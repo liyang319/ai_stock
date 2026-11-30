@@ -1,0 +1,488 @@
+"""模拟盘账本：paper_trade.db（与真实数据文件完全隔离）。
+
+表：settings / base_positions / accounts / positions / orders / equity。
+实时与回放账本通过 mode 字段隔离（实时/回放）。
+"""
+
+import datetime as dt
+import os
+import sqlite3
+import threading
+from contextlib import closing
+from pathlib import Path
+
+PAPER_DB = Path(
+    os.environ.get("AI_STOCK_PAPER_DB", Path(__file__).with_name("paper_trade.db"))
+)
+
+MODE_LIVE = "实时"
+MODE_REPLAY = "回放"
+
+_DEFAULT_SETTINGS = {
+    "initial_cash": 100000.0,
+    "buy_qty": 500,
+    "sell_qty": 500,
+    "commission_rate": 0.00025,
+    "min_commission": 5.0,
+    "stamp_tax_rate": 0.0005,
+    "transfer_fee_rate": 0.00001,
+    "slippage": 0.001,
+}
+
+_LOCK = threading.Lock()
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    initial_cash REAL NOT NULL,
+    buy_qty INTEGER NOT NULL,
+    sell_qty INTEGER NOT NULL,
+    commission_rate REAL NOT NULL,
+    min_commission REAL NOT NULL,
+    stamp_tax_rate REAL NOT NULL,
+    transfer_fee_rate REAL NOT NULL,
+    slippage REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS base_positions (
+    code TEXT PRIMARY KEY,
+    stock TEXT,
+    cost REAL NOT NULL DEFAULT 0,
+    quantity INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS accounts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    initial_cash REAL NOT NULL,
+    initial_asset REAL NOT NULL DEFAULT 0,
+    cash REAL NOT NULL,
+    realized_pnl REAL NOT NULL DEFAULT 0,
+    last_date TEXT,
+    updated_at TEXT,
+    UNIQUE(mode, strategy)
+);
+CREATE TABLE IF NOT EXISTS positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    code TEXT NOT NULL,
+    stock TEXT,
+    quantity INTEGER NOT NULL DEFAULT 0,
+    available INTEGER NOT NULL DEFAULT 0,
+    avg_cost REAL NOT NULL DEFAULT 0,
+    last_price REAL NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    UNIQUE(mode, strategy, code)
+);
+CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    code TEXT NOT NULL,
+    stock TEXT,
+    action TEXT NOT NULL,
+    price REAL NOT NULL,
+    quantity INTEGER NOT NULL,
+    amount REAL NOT NULL,
+    commission REAL NOT NULL DEFAULT 0,
+    stamp_tax REAL NOT NULL DEFAULT 0,
+    transfer_fee REAL NOT NULL DEFAULT 0,
+    fee REAL NOT NULL DEFAULT 0,
+    signal_time TEXT,
+    trade_date TEXT NOT NULL,
+    created_at TEXT,
+    UNIQUE(mode, strategy, code, action, trade_date)
+);
+CREATE TABLE IF NOT EXISTS equity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    total_asset REAL NOT NULL,
+    cash REAL NOT NULL,
+    market_value REAL NOT NULL,
+    UNIQUE(mode, strategy, trade_date)
+);
+"""
+
+
+def _open():
+    conn = sqlite3.connect(PAPER_DB)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=3000")
+    conn.executescript(_SCHEMA)
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
+    if "initial_asset" not in cols:
+        conn.execute("ALTER TABLE accounts ADD COLUMN initial_asset REAL DEFAULT 0")
+        conn.execute("UPDATE accounts SET initial_asset=initial_cash WHERE initial_asset IS NULL OR initial_asset=0")
+    row = conn.execute("SELECT COUNT(*) AS n FROM settings").fetchone()
+    if row["n"] == 0:
+        conn.execute(
+            "INSERT INTO settings (id, initial_cash, buy_qty, sell_qty, "
+            "commission_rate, min_commission, stamp_tax_rate, transfer_fee_rate, slippage) "
+            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                _DEFAULT_SETTINGS["initial_cash"], _DEFAULT_SETTINGS["buy_qty"],
+                _DEFAULT_SETTINGS["sell_qty"], _DEFAULT_SETTINGS["commission_rate"],
+                _DEFAULT_SETTINGS["min_commission"], _DEFAULT_SETTINGS["stamp_tax_rate"],
+                _DEFAULT_SETTINGS["transfer_fee_rate"], _DEFAULT_SETTINGS["slippage"],
+            ),
+        )
+    return conn
+
+
+def ensure_database() -> None:
+    with _LOCK, closing(_open()) as conn:
+        conn.commit()
+
+
+def get_settings() -> dict:
+    with closing(_open()) as conn:
+        row = conn.execute("SELECT * FROM settings WHERE id=1").fetchone()
+    return {k: row[k] for k in row.keys() if k != "id"}
+
+
+def save_settings(values: dict) -> None:
+    current = get_settings()
+    current.update({k: v for k, v in values.items() if k in current})
+    with _LOCK, closing(_open()) as conn:
+        conn.execute(
+            "UPDATE settings SET initial_cash=?, buy_qty=?, sell_qty=?, "
+            "commission_rate=?, min_commission=?, stamp_tax_rate=?, "
+            "transfer_fee_rate=?, slippage=? WHERE id=1",
+            (
+                float(current["initial_cash"]), int(current["buy_qty"]),
+                int(current["sell_qty"]), float(current["commission_rate"]),
+                float(current["min_commission"]), float(current["stamp_tax_rate"]),
+                float(current["transfer_fee_rate"]), float(current["slippage"]),
+            ),
+        )
+        conn.commit()
+
+
+def get_base_positions() -> list[dict]:
+    with closing(_open()) as conn:
+        rows = conn.execute(
+            "SELECT code, stock, cost, quantity FROM base_positions ORDER BY code"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_base_positions(rows: list[dict]) -> None:
+    with _LOCK, closing(_open()) as conn:
+        conn.execute("DELETE FROM base_positions")
+        conn.executemany(
+            "INSERT INTO base_positions (code, stock, cost, quantity) VALUES (?, ?, ?, ?)",
+            [
+                (str(r["code"]), r.get("stock", ""), float(r.get("cost") or 0),
+                 int(r.get("quantity") or 0))
+                for r in rows
+            ],
+        )
+        conn.commit()
+
+
+def _create_account(conn, mode: str, strategy: str, first_date: str) -> None:
+    settings = {k: conn.execute("SELECT * FROM settings WHERE id=1").fetchone()[k]
+                for k in _DEFAULT_SETTINGS}
+    initial = float(settings["initial_cash"])
+    base = conn.execute("SELECT code, stock, cost, quantity FROM base_positions").fetchall()
+    base_market_value = sum(
+        int(r["quantity"]) * float(r["cost"] or 0) for r in base
+    )
+    initial_asset = initial + base_market_value
+    conn.execute(
+        "INSERT INTO accounts (mode, strategy, initial_cash, initial_asset, cash, "
+        "realized_pnl, last_date, updated_at) VALUES (?, ?, ?, ?, ?, 0, ?, ?)",
+        (mode, strategy, initial, initial_asset, initial, first_date,
+         dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+    )
+    market_value = 0.0
+    for row in base:
+        qty = int(row["quantity"])
+        if qty <= 0:
+            continue
+        cost = float(row["cost"] or 0)
+        conn.execute(
+            "INSERT INTO positions (mode, strategy, code, stock, quantity, available, "
+            "avg_cost, last_price, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (mode, strategy, row["code"], row["stock"], qty, qty, cost, cost,
+             dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        market_value += qty * cost
+    _snapshot_equity(conn, mode, strategy, first_date, initial, market_value)
+
+
+def create_accounts_for(mode: str, strategies: list[str], trade_date: str) -> None:
+    with _LOCK, closing(_open()) as conn:
+        for strategy in strategies:
+            exists = conn.execute(
+                "SELECT 1 FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
+            ).fetchone()
+            if not exists:
+                _create_account(conn, mode, strategy, trade_date)
+        conn.commit()
+
+
+def list_accounts(mode: str) -> list[dict]:
+    with closing(_open()) as conn:
+        rows = conn.execute(
+            "SELECT mode, strategy, initial_cash, cash, realized_pnl, last_date, updated_at "
+            "FROM accounts WHERE mode=? ORDER BY id", (mode,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def mark_prices(mode: str, price_map: dict) -> None:
+    """用最新价刷新该账本全部持仓的最新价（用于市值/浮动盈亏）。"""
+    if not price_map:
+        return
+    with _LOCK, closing(_open()) as conn:
+        for code, price in price_map.items():
+            if price and price > 0:
+                conn.execute(
+                    "UPDATE positions SET last_price=? WHERE mode=? AND code=?",
+                    (float(price), mode, str(code)),
+                )
+        conn.commit()
+
+
+def get_account(mode: str, strategy: str):
+    with closing(_open()) as conn:
+        row = conn.execute(
+            "SELECT * FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def get_positions(mode: str, strategy: str) -> list[dict]:
+    with closing(_open()) as conn:
+        rows = conn.execute(
+            "SELECT code, stock, quantity, available, avg_cost, last_price "
+            "FROM positions WHERE mode=? AND strategy=? ORDER BY code",
+            (mode, strategy),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_orders(mode: str, strategy: str, limit: int = 200) -> list[dict]:
+    with closing(_open()) as conn:
+        rows = conn.execute(
+            "SELECT strategy, code, stock, action, price, quantity, amount, fee, "
+            "signal_time, trade_date, created_at FROM orders "
+            "WHERE mode=? AND strategy=? ORDER BY id DESC LIMIT ?",
+            (mode, strategy, limit),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def _snapshot_equity(conn, mode: str, strategy: str, trade_date: str,
+                     cash: float, market_value: float) -> None:
+    total = cash + market_value
+    conn.execute(
+        "INSERT INTO equity (mode, strategy, trade_date, total_asset, cash, market_value) "
+        "VALUES (?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(mode, strategy, trade_date) DO UPDATE SET "
+        "total_asset=excluded.total_asset, cash=excluded.cash, "
+        "market_value=excluded.market_value",
+        (mode, strategy, trade_date, total, cash, market_value),
+    )
+
+
+def _position_value(conn, mode: str, strategy: str) -> float:
+    row = conn.execute(
+        "SELECT COALESCE(SUM(quantity * last_price), 0) AS mv FROM positions "
+        "WHERE mode=? AND strategy=?", (mode, strategy),
+    ).fetchone()
+    return float(row["mv"])
+
+
+def _fees(settings: dict, action: str, amount: float) -> tuple[float, float, float]:
+    commission = max(amount * settings["commission_rate"], settings["min_commission"])
+    transfer = amount * settings["transfer_fee_rate"]
+    stamp = amount * settings["stamp_tax_rate"] if action == "卖" else 0.0
+    return commission, stamp, transfer
+
+
+def execute_signals(mode: str, entries: list[dict],
+                    price_map: dict | None = None) -> list[dict]:
+    """按信号执行模拟买卖（每笔 buy_qty/sell_qty，默认 500 股）。
+
+    entries 需含 strategy/code/stock/action/price/time/date。
+    同一 mode+策略+股票+方向+交易日期 只执行一次。
+    """
+    if not entries:
+        return []
+    results = []
+    settings = get_settings()
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    price_map = price_map or {}
+    ordered = sorted(entries, key=lambda e: (str(e.get("date", "")), str(e.get("time", ""))))
+    refreshed = set()
+    with _LOCK, closing(_open()) as conn:
+        for entry in ordered:
+            strategy = entry["strategy"]
+            code = str(entry.get("code") or "")
+            stock = entry.get("stock") or code
+            action = entry["action"]
+            trade_date = str(entry.get("date") or "")
+            if not code or action not in ("买", "卖"):
+                continue
+            account = conn.execute(
+                "SELECT * FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
+            ).fetchone()
+            if not account:
+                _create_account(conn, mode, strategy, trade_date)
+                account = conn.execute(
+                    "SELECT * FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
+                ).fetchone()
+            # 交易日切换：解锁 T+1 可用数量
+            if trade_date > (account["last_date"] or ""):
+                conn.execute(
+                    "UPDATE positions SET available=quantity WHERE mode=? AND strategy=?",
+                    (mode, strategy),
+                )
+                conn.execute(
+                    "UPDATE accounts SET last_date=? WHERE mode=? AND strategy=?",
+                    (trade_date, mode, strategy),
+                )
+                account = conn.execute(
+                    "SELECT * FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
+                ).fetchone()
+            if price_map and strategy not in refreshed:
+                for map_code, map_price in price_map.items():
+                    if map_price and float(map_price) > 0:
+                        conn.execute(
+                            "UPDATE positions SET last_price=? "
+                            "WHERE mode=? AND strategy=? AND code=?",
+                            (float(map_price), mode, strategy, str(map_code)),
+                        )
+                refreshed.add(strategy)
+            duplicate = conn.execute(
+                "SELECT 1 FROM orders WHERE mode=? AND strategy=? AND code=? "
+                "AND action=? AND trade_date=?",
+                (mode, strategy, code, action, trade_date),
+            ).fetchone()
+            if duplicate:
+                results.append({"skip": "重复信号", "strategy": strategy, "code": code})
+                continue
+            raw_price = price_map.get(code) if mode == MODE_LIVE else None
+            raw_price = float(raw_price or entry.get("price") or 0)
+            if raw_price <= 0:
+                results.append({"skip": "无有效价格", "strategy": strategy, "code": code})
+                continue
+            slip = float(settings["slippage"])
+            price = round(raw_price * (1 + slip) if action == "买"
+                          else raw_price * (1 - slip), 3)
+            cash = float(account["cash"])
+            pos = conn.execute(
+                "SELECT * FROM positions WHERE mode=? AND strategy=? AND code=?",
+                (mode, strategy, code),
+            ).fetchone()
+
+            if action == "买":
+                qty = int(settings["buy_qty"])
+                commission = stamp = transfer = 0.0
+                amount = 0.0
+                while qty >= 100:
+                    amount = price * qty
+                    commission, stamp, transfer = _fees(settings, "买", amount)
+                    if amount + commission + stamp + transfer <= cash + 1e-9:
+                        break
+                    qty -= 100
+                if qty < 100:
+                    results.append({"skip": "资金不足", "strategy": strategy, "code": code})
+                    continue
+                total_fee = commission + stamp + transfer
+                cash -= amount + total_fee
+                if pos:
+                    new_qty = int(pos["quantity"]) + qty
+                    new_cost = (float(pos["avg_cost"]) * int(pos["quantity"])
+                                + amount + total_fee) / new_qty
+                    conn.execute(
+                        "UPDATE positions SET quantity=?, avg_cost=?, last_price=?, "
+                        "updated_at=? WHERE id=?",
+                        (new_qty, new_cost, price, now, pos["id"]),
+                    )
+                else:
+                    cost = (amount + total_fee) / qty
+                    conn.execute(
+                        "INSERT INTO positions (mode, strategy, code, stock, quantity, "
+                        "available, avg_cost, last_price, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                        (mode, strategy, code, stock, qty, cost, price, now),
+                    )
+            else:
+                if not pos:
+                    results.append({"skip": "无持仓", "strategy": strategy, "code": code})
+                    continue
+                qty = min(int(settings["sell_qty"]), int(pos["available"]))
+                if qty <= 0:
+                    results.append({"skip": "T+1 无可卖数量", "strategy": strategy, "code": code})
+                    continue
+                amount = price * qty
+                commission, stamp, transfer = _fees(settings, "卖", amount)
+                total_fee = commission + stamp + transfer
+                cash += amount - total_fee
+                realized = float(account["realized_pnl"]) + (
+                    price - float(pos["avg_cost"])) * qty - total_fee
+                new_qty = int(pos["quantity"]) - qty
+                if new_qty <= 0:
+                    conn.execute("DELETE FROM positions WHERE id=?", (pos["id"],))
+                else:
+                    conn.execute(
+                        "UPDATE positions SET quantity=?, available=?, last_price=?, "
+                        "updated_at=? WHERE id=?",
+                        (new_qty, int(pos["available"]) - qty, price, now, pos["id"]),
+                    )
+                conn.execute(
+                    "UPDATE accounts SET realized_pnl=? WHERE mode=? AND strategy=?",
+                    (realized, mode, strategy),
+                )
+
+            conn.execute(
+                "INSERT INTO orders (mode, strategy, code, stock, action, price, quantity, "
+                "amount, commission, stamp_tax, transfer_fee, fee, signal_time, trade_date, "
+                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (mode, strategy, code, stock, action, price, qty, amount,
+                 commission, stamp, transfer, commission + stamp + transfer,
+                 entry.get("time", ""), trade_date, now),
+            )
+            conn.execute(
+                "UPDATE accounts SET cash=?, updated_at=? WHERE mode=? AND strategy=?",
+                (cash, now, mode, strategy),
+            )
+            market_value = _position_value(conn, mode, strategy)
+            _snapshot_equity(conn, mode, strategy, trade_date, cash, market_value)
+            results.append({
+                "strategy": strategy, "code": code, "action": action,
+                "price": price, "quantity": qty,
+            })
+        conn.commit()
+    return results
+
+
+def reset_account(mode: str, strategy: str, trade_date: str) -> None:
+    """恢复初始资金 + 基础持仓（清空该账户成交与权益历史）。"""
+    with _LOCK, closing(_open()) as conn:
+        for table in ("orders", "equity", "positions", "accounts"):
+            if table == "accounts":
+                conn.execute("DELETE FROM accounts WHERE mode=? AND strategy=?", (mode, strategy))
+            else:
+                conn.execute(f"DELETE FROM {table} WHERE mode=? AND strategy=?", (mode, strategy))
+        _create_account(conn, mode, strategy, trade_date)
+        conn.commit()
+
+
+def clear_account(mode: str, strategy: str) -> None:
+    with _LOCK, closing(_open()) as conn:
+        for table in ("orders", "equity", "positions", "accounts"):
+            conn.execute(f"DELETE FROM {table} WHERE mode=? AND strategy=?", (mode, strategy))
+        conn.commit()
+
+
+def clear_mode(mode: str) -> None:
+    with _LOCK, closing(_open()) as conn:
+        for table in ("orders", "equity", "positions", "accounts"):
+            conn.execute(f"DELETE FROM {table} WHERE mode=?", (mode,))
+        conn.commit()

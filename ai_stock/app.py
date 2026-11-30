@@ -25,6 +25,7 @@ from streamlit_sortables import sort_items
 
 import db_log
 import excel_log
+import paper_db
 import storage_backup
 import strategies
 import strategy_bollinger
@@ -1118,6 +1119,7 @@ def run_enabled_strategies(snapshot: dict) -> None:
             if price is not None:
                 trade_entries.append({
                     "strategy": strategy,
+                    "code": code,
                     "stock": stock_name,
                     "action": action,
                     "price": price,
@@ -1136,6 +1138,21 @@ def run_enabled_strategies(snapshot: dict) -> None:
             db_log.append_trade_logs(trade_entries, dedupe=True)
         except Exception as exc:
             add_log(f"SQLite 交易日志写入失败：{exc}", "debug")
+        if st.session_state.get("sim_running"):
+            price_map = {}
+            if not spot.empty and "最新价" in spot.columns:
+                for code_key, price in zip(
+                    spot["代码"].astype(str),
+                    pd.to_numeric(spot["最新价"], errors="coerce"),
+                ):
+                    if pd.notna(price) and price > 0:
+                        price_map[str(code_key)] = float(price)
+            try:
+                paper_db.execute_signals(
+                    paper_db.MODE_LIVE, trade_entries, price_map
+                )
+            except Exception as exc:
+                add_log(f"实时模拟交易失败：{exc}", "debug")
 
 
 def load_kline_before(code: str, trade_day: dt.date) -> pd.DataFrame:
@@ -1164,6 +1181,7 @@ def _add_replay_entry(strategy, color, stock_name, code, action, price, when,
         )
     entries.append({
         "strategy": strategy,
+        "code": code,
         "stock": stock_name,
         "action": action,
         "price": price,
@@ -1305,6 +1323,10 @@ def run_replay(target_date: dt.date) -> dict:
             )
         except Exception as exc:
             add_log(f"盘点暂存数据库写入失败：{exc}", "debug")
+        try:
+            paper_db.execute_signals(paper_db.MODE_REPLAY, entries)
+        except Exception as exc:
+            add_log(f"回放模拟交易失败：{exc}", "debug")
     return result
 
 
@@ -1860,6 +1882,351 @@ def render_trade_data_panel() -> None:
         )
 
 
+def _paper_table(headers: list[str], rows: list[str]) -> None:
+    if not rows:
+        st.caption("暂无数据")
+        return
+    th = ("position:sticky;top:0;background:#f7f8fa;padding:6px 8px;"
+          "font-weight:600;text-align:center;border-bottom:1px solid #e6e6e6;"
+          "white-space:nowrap")
+    header_html = "".join(f"<th style='{th}'>{h}</th>" for h in headers)
+    st.markdown(
+        "<div style='max-height:320px;overflow:auto;border:1px solid #eee;"
+        "border-radius:8px;margin-top:4px'>"
+        "<table style='width:100%;border-collapse:collapse;font-size:0.82rem'>"
+        f"<thead><tr>{header_html}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _paper_holdings_table(positions: list[dict]) -> None:
+    rows = []
+    for idx, pos in enumerate(positions):
+        qty = int(pos["quantity"])
+        avail = int(pos["available"])
+        cost = float(pos["avg_cost"])
+        last = float(pos["last_price"])
+        market = qty * last
+        pnl = (last - cost) * qty
+        color = UP_COLOR if pnl > 0 else DOWN_COLOR if pnl < 0 else "#111111"
+        bg = "#ffffff" if idx % 2 == 0 else "#fafbfc"
+        td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
+        rows.append(
+            f"<tr><td style='{td}'>{pos['code']}</td>"
+            f"<td style='{td}'>{html.escape(str(pos['stock'] or ''))}</td>"
+            f"<td style='{td}'>{qty}</td><td style='{td}'>{avail}</td>"
+            f"<td style='{td}'>{cost:.2f}</td><td style='{td}'>{last:.2f}</td>"
+            f"<td style='{td}'>{market:,.2f}</td>"
+            f"<td style='{td};color:{color};font-weight:600'>{pnl:+,.2f}</td></tr>"
+        )
+    _paper_table(
+        ["代码", "股票", "持仓数量", "可用数量", "成本价", "最新价", "市值", "浮动盈亏"],
+        rows,
+    )
+
+
+def _paper_orders_table(orders: list[dict], mode: str) -> None:
+    rows = []
+    for idx, order in enumerate(orders):
+        action = str(order["action"])
+        color = UP_COLOR if action == "买" else DOWN_COLOR if action == "卖" else "#111111"
+        bg = "#ffffff" if idx % 2 == 0 else "#fafbfc"
+        td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
+        rows.append(
+            f"<tr><td style='{td}'>{order['trade_date']}</td>"
+            f"<td style='{td}'>{order['signal_time'] or ''}</td>"
+            f"<td style='{td};color:{color};font-weight:600'>{action}</td>"
+            f"<td style='{td}'>{float(order['price']):.2f}</td>"
+            f"<td style='{td}'>{int(order['quantity'])}</td>"
+            f"<td style='{td}'>{float(order['amount']):,.2f}</td>"
+            f"<td style='{td}'>{float(order['fee']):.2f}</td>"
+            f"<td style='{td}'>{mode}</td></tr>"
+        )
+    _paper_table(
+        ["交易日期", "交易时间", "买卖", "价格", "数量", "金额", "费用", "账本"],
+        rows,
+    )
+
+
+def render_paper_account(mode: str, strategy: str) -> None:
+    account = paper_db.get_account(mode, strategy)
+    if not account:
+        st.caption("账户不存在")
+        return
+    positions = paper_db.get_positions(mode, strategy)
+    orders = paper_db.get_orders(mode, strategy, 100)
+    market_value = sum(int(p["quantity"]) * float(p["last_price"]) for p in positions)
+    floating = sum(
+        (float(p["last_price"]) - float(p["avg_cost"])) * int(p["quantity"])
+        for p in positions
+    )
+    total = float(account["cash"]) + market_value
+    initial = float(account.get("initial_asset") or account["initial_cash"]) or 1.0
+    return_rate = (total - initial) / initial * 100
+
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("总资产", f"{total:,.2f}")
+    m2.metric("可用现金", f"{float(account['cash']):,.2f}")
+    m3.metric("持仓市值", f"{market_value:,.2f}")
+    m4.metric("浮动盈亏", f"{floating:+,.2f}")
+    m5.metric("已实现盈亏", f"{float(account['realized_pnl']):+,.2f}")
+    m6.metric("收益率", f"{return_rate:+.2f}%")
+
+    st.markdown("**持仓**")
+    _paper_holdings_table(positions)
+    st.markdown("**成交记录**")
+    _paper_orders_table(orders, mode)
+
+    b1, b2 = st.columns(2)
+    if b1.button("复位该账户", key=f"paper_reset_{mode}_{strategy}", width=BTN_WIDTH):
+        _dialog_reset_paper(mode, strategy)
+    if b2.button("清除该账户数据", key=f"paper_clear_{mode}_{strategy}", width=BTN_WIDTH):
+        _dialog_clear_paper(mode, strategy)
+
+
+@st.dialog("确认复位该账户")
+def _dialog_reset_paper(mode: str, strategy: str) -> None:
+    st.warning(
+        f"将把「{strategy}」（{mode}账本）恢复为初始资金 + 当前基础持仓，"
+        "并清空该账户的成交与权益历史。"
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("确认复位", type="primary", key=f"confirm_reset_{mode}_{strategy}",
+                 width="stretch"):
+        try:
+            paper_db.reset_account(
+                mode, strategy, dt.date.today().strftime("%Y-%m-%d")
+            )
+            msg = f"已复位账户：{strategy}"
+        except Exception as exc:
+            msg = f"复位失败：{exc}"
+        st.session_state["paper_msg"] = msg
+        st.rerun(scope="app")
+    if c2.button("取消", key=f"cancel_reset_{mode}_{strategy}", width="stretch"):
+        st.rerun()
+
+
+@st.dialog("确认清除该账户数据")
+def _dialog_clear_paper(mode: str, strategy: str) -> None:
+    st.warning(f"将删除「{strategy}」（{mode}账本）的账户、持仓与全部成交记录。")
+    c1, c2 = st.columns(2)
+    if c1.button("确认清除", type="primary", key=f"confirm_clear_{mode}_{strategy}",
+                 width="stretch"):
+        try:
+            paper_db.clear_account(mode, strategy)
+            msg = f"已清除账户数据：{strategy}"
+        except Exception as exc:
+            msg = f"清除失败：{exc}"
+        st.session_state["paper_msg"] = msg
+        st.rerun(scope="app")
+    if c2.button("取消", key=f"cancel_clear_{mode}_{strategy}", width="stretch"):
+        st.rerun()
+
+
+@st.dialog("确认重置回放账本")
+def _dialog_reset_replay() -> None:
+    st.warning("将清空回放账本的全部账户、持仓、成交与权益记录。")
+    c1, c2 = st.columns(2)
+    if c1.button("确认重置", type="primary", key="confirm_reset_replay",
+                 width="stretch"):
+        try:
+            paper_db.clear_mode(paper_db.MODE_REPLAY)
+            msg = "已重置回放账本"
+        except Exception as exc:
+            msg = f"重置失败：{exc}"
+        st.session_state["paper_msg"] = msg
+        st.rerun(scope="app")
+    if c2.button("取消", key="cancel_reset_replay", width="stretch"):
+        st.rerun()
+
+
+@st.fragment
+def render_paper_panel(stock_index: pd.DataFrame) -> None:
+    with st.container(border=True, key="paper_panel"):
+        st.subheader("模拟盘")
+        msg = st.session_state.pop("paper_msg", None)
+        if msg:
+            st.success(msg)
+
+        mode_label = st.radio(
+            "账本", ["实时模拟", "回放账本"], horizontal=True, key="paper_mode"
+        )
+        mode = paper_db.MODE_LIVE if mode_label == "实时模拟" else paper_db.MODE_REPLAY
+        selected = [
+            QUANT_STRATEGIES[i] for i in range(len(QUANT_STRATEGIES))
+            if st.session_state.get(f"strategy_{i}")
+        ]
+        running = bool(st.session_state.get("sim_running"))
+
+        st.markdown("**基础仓位设置**（作为所有策略账户的初始持仓模板）")
+        settings = paper_db.get_settings()
+        s1, s2, s3 = st.columns(3)
+        initial_cash = s1.number_input(
+            "每策略初始现金", min_value=1000.0,
+            value=float(settings["initial_cash"]), step=10000.0,
+            key="paper_initial_cash",
+        )
+        buy_qty = s2.number_input(
+            "每笔买入股数", min_value=100, value=int(settings["buy_qty"]),
+            step=100, key="paper_buy_qty",
+        )
+        sell_qty = s3.number_input(
+            "每笔卖出股数", min_value=100, value=int(settings["sell_qty"]),
+            step=100, key="paper_sell_qty",
+        )
+        st.caption("初始总资产 = 初始现金 + 基础持仓市值；收益率以此为基准。")
+        with st.expander("费用与滑点设置", expanded=False):
+            f1, f2, f3, f4 = st.columns(4)
+            commission_rate = f1.number_input(
+                "佣金率", min_value=0.0, value=float(settings["commission_rate"]),
+                format="%.5f", step=0.00005, key="paper_comm_rate",
+            )
+            min_commission = f2.number_input(
+                "最低佣金", min_value=0.0, value=float(settings["min_commission"]),
+                step=1.0, key="paper_min_comm",
+            )
+            stamp_tax_rate = f3.number_input(
+                "印花税(卖出)", min_value=0.0, value=float(settings["stamp_tax_rate"]),
+                format="%.5f", step=0.0001, key="paper_stamp_tax",
+            )
+            slippage = f4.number_input(
+                "滑点", min_value=0.0, value=float(settings["slippage"]),
+                format="%.4f", step=0.0005, key="paper_slippage",
+            )
+
+        names = (
+            dict(zip(stock_index["代码"], stock_index["名称"]))
+            if not stock_index.empty else {}
+        )
+        base_map = {row["code"]: row for row in paper_db.get_base_positions()}
+        rows = []
+        for code in st.session_state.get("watchlist", []):
+            base = base_map.get(code, {})
+            rows.append({
+                "股票代码": code,
+                "股票名称": names.get(code, base.get("stock") or code),
+                "成本价": float(base.get("cost") or 0.0),
+                "持股数量": int(base.get("quantity") or 0),
+            })
+        editor = st.data_editor(
+            pd.DataFrame(rows, columns=["股票代码", "股票名称", "成本价", "持股数量"]),
+            hide_index=True,
+            key="paper_base_editor",
+            column_config={
+                "股票代码": st.column_config.TextColumn(disabled=True),
+                "股票名称": st.column_config.TextColumn(disabled=True),
+                "成本价": st.column_config.NumberColumn(
+                    min_value=0.0, step=0.01, format="%.2f"
+                ),
+                "持股数量": st.column_config.NumberColumn(min_value=0, step=100),
+            },
+        )
+
+        def _save_params() -> None:
+            paper_db.save_settings({
+                "initial_cash": float(initial_cash),
+                "buy_qty": int(buy_qty),
+                "sell_qty": int(sell_qty),
+                "commission_rate": float(commission_rate),
+                "min_commission": float(min_commission),
+                "stamp_tax_rate": float(stamp_tax_rate),
+                "slippage": float(slippage),
+            })
+            records = [
+                {
+                    "code": str(row["股票代码"]),
+                    "stock": str(row["股票名称"]),
+                    "cost": float(row["成本价"] or 0),
+                    "quantity": int(row["持股数量"] or 0),
+                }
+                for _, row in editor.iterrows()
+            ]
+            paper_db.save_base_positions(records)
+
+        if st.button("保存基础仓位与参数", key="paper_save_btn", width=BTN_WIDTH):
+            try:
+                _save_params()
+                st.session_state["paper_msg"] = "已保存基础仓位与参数"
+            except Exception as exc:
+                st.session_state["paper_msg"] = f"保存失败：{exc}"
+            st.rerun()
+
+        st.divider()
+        toggle_col, status_col = st.columns([1, 3], vertical_alignment="center")
+        if toggle_col.button(
+            "停止模拟交易" if running else "开启模拟交易",
+            key="sim_toggle_btn",
+            type="secondary" if running else "primary",
+            width=BTN_WIDTH,
+        ):
+            if running:
+                st.session_state["sim_running"] = False
+                st.session_state["paper_msg"] = "已停止模拟交易"
+            elif not selected:
+                st.session_state["paper_msg"] = "请先在上方「量化策略」中勾选策略"
+            else:
+                try:
+                    _save_params()
+                    paper_db.create_accounts_for(
+                        paper_db.MODE_LIVE, selected,
+                        dt.date.today().strftime("%Y-%m-%d"),
+                    )
+                    st.session_state["sim_running"] = True
+                    st.session_state["paper_msg"] = (
+                        f"已开启模拟交易：{len(selected)} 个策略（实时账本）"
+                    )
+                except Exception as exc:
+                    st.session_state["paper_msg"] = f"开启失败：{exc}"
+            st.rerun()
+
+        if running:
+            if is_trading_time():
+                status = "模拟交易中（实时）"
+                color = DOWN_COLOR
+            else:
+                status = "已开启 · 当前交易时段外，暂停执行"
+                color = "#f59e0b"
+        else:
+            status = "已停止"
+            color = FLAT_COLOR
+        status_col.markdown(
+            f"状态：<span style='color:{color};font-weight:600'>{status}</span>",
+            unsafe_allow_html=True,
+        )
+        st.caption("开启/停止控制实时账本；回放账本由「盘点数据」自动更新。")
+
+        if mode == paper_db.MODE_LIVE:
+            snapshot_spot = st.session_state.get("watch_snapshot", {}).get(
+                "spot", pd.DataFrame()
+            )
+            if not snapshot_spot.empty and "最新价" in snapshot_spot.columns:
+                live_prices = {
+                    str(code): float(price)
+                    for code, price in zip(
+                        snapshot_spot["代码"].astype(str),
+                        pd.to_numeric(snapshot_spot["最新价"], errors="coerce"),
+                    )
+                    if pd.notna(price) and price > 0
+                }
+                try:
+                    paper_db.mark_prices(paper_db.MODE_LIVE, live_prices)
+                except Exception:
+                    pass
+
+        if mode == paper_db.MODE_REPLAY:
+            if st.button("重置回放账本", key="reset_replay_btn", width=BTN_WIDTH):
+                _dialog_reset_replay()
+
+        accounts = paper_db.list_accounts(mode)
+        if not accounts:
+            st.info("该账本暂无策略账户。开启模拟交易或执行盘点后生成。")
+        else:
+            tabs = st.tabs([acc["strategy"] for acc in accounts])
+            for tab, acc in zip(tabs, accounts):
+                with tab:
+                    render_paper_account(mode, acc["strategy"])
+
+
 def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> None:
     codes = st.session_state.get("watchlist", [])
     snapshot = st.session_state.get("watch_snapshot", {})
@@ -1919,6 +2286,7 @@ def main() -> None:
             excel_log.ensure_workbook(excel_log.INVENTORY_FILE)
             db_log.ensure_database(db_log.MAIN_DB)
             db_log.ensure_database(db_log.INVENTORY_DB)
+            paper_db.ensure_database()
             st.session_state["store_ready"] = True
         except Exception as exc:
             add_log(f"交易数据文件创建失败：{exc}", "debug")
@@ -1984,6 +2352,7 @@ def main() -> None:
     st.session_state["panel_params"] = (chart_type, period_label, range_label)
     ensure_watch_snapshot(chart_type, period_label, range_label)
     watch_panel(chart_type, period_label, range_label)
+    render_paper_panel(stock_index)
 
     # 页面渲染完成后再执行耗时的数据刷新，避免整页发白
     if refresh:
