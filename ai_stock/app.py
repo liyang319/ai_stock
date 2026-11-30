@@ -2060,7 +2060,7 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
 
         st.markdown("**基础仓位设置**（作为所有策略账户的初始持仓模板）")
         settings = paper_db.get_settings()
-        s1, s2, s3 = st.columns(3)
+        s1, s2, s3, s4 = st.columns(4)
         initial_cash = s1.number_input(
             "每策略初始现金", min_value=1000.0,
             value=float(settings["initial_cash"]), step=10000.0,
@@ -2070,11 +2070,24 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
             "每笔买入股数", min_value=100, value=int(settings["buy_qty"]),
             step=100, key="paper_buy_qty",
         )
-        sell_qty = s3.number_input(
+        default_sell_mode = (
+            settings.get("sell_mode") if settings.get("sell_mode") in ("全部可用", "固定数量")
+            else "全部可用"
+        )
+        sell_mode = s3.selectbox(
+            "卖出方式", ["全部可用", "固定数量"],
+            index=0 if default_sell_mode == "全部可用" else 1,
+            key="paper_sell_mode",
+        )
+        sell_qty = s4.number_input(
             "每笔卖出股数", min_value=100, value=int(settings["sell_qty"]),
             step=100, key="paper_sell_qty",
+            disabled=(sell_mode == "全部可用"),
         )
-        st.caption("初始总资产 = 初始现金 + 基础持仓市值；收益率以此为基准。")
+        st.caption(
+            "初始总资产 = 初始现金 + 基础持仓市值；收益率以此为基准。"
+            "卖出方式默认「全部可用」（卖出信号即清仓），也可切换为固定股数。"
+        )
         with st.expander("费用与滑点设置", expanded=False):
             f1, f2, f3, f4 = st.columns(4)
             commission_rate = f1.number_input(
@@ -2127,6 +2140,7 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
                 "initial_cash": float(initial_cash),
                 "buy_qty": int(buy_qty),
                 "sell_qty": int(sell_qty),
+                "sell_mode": str(sell_mode),
                 "commission_rate": float(commission_rate),
                 "min_commission": float(min_commission),
                 "stamp_tax_rate": float(stamp_tax_rate),

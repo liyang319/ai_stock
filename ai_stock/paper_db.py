@@ -22,6 +22,7 @@ _DEFAULT_SETTINGS = {
     "initial_cash": 100000.0,
     "buy_qty": 500,
     "sell_qty": 500,
+    "sell_mode": "全部可用",
     "commission_rate": 0.00025,
     "min_commission": 5.0,
     "stamp_tax_rate": 0.0005,
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS settings (
     initial_cash REAL NOT NULL,
     buy_qty INTEGER NOT NULL,
     sell_qty INTEGER NOT NULL,
+    sell_mode TEXT NOT NULL DEFAULT '全部可用',
     commission_rate REAL NOT NULL,
     min_commission REAL NOT NULL,
     stamp_tax_rate REAL NOT NULL,
@@ -111,6 +113,10 @@ def _open():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=3000")
     conn.executescript(_SCHEMA)
+    setting_cols = [r[1] for r in conn.execute("PRAGMA table_info(settings)")]
+    if "sell_mode" not in setting_cols:
+        conn.execute("ALTER TABLE settings ADD COLUMN sell_mode TEXT DEFAULT '全部可用'")
+        conn.execute("UPDATE settings SET sell_mode='全部可用' WHERE sell_mode IS NULL OR sell_mode=''")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
     if "initial_asset" not in cols:
         conn.execute("ALTER TABLE accounts ADD COLUMN initial_asset REAL DEFAULT 0")
@@ -118,12 +124,13 @@ def _open():
     row = conn.execute("SELECT COUNT(*) AS n FROM settings").fetchone()
     if row["n"] == 0:
         conn.execute(
-            "INSERT INTO settings (id, initial_cash, buy_qty, sell_qty, "
+            "INSERT INTO settings (id, initial_cash, buy_qty, sell_qty, sell_mode, "
             "commission_rate, min_commission, stamp_tax_rate, transfer_fee_rate, slippage) "
-            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 _DEFAULT_SETTINGS["initial_cash"], _DEFAULT_SETTINGS["buy_qty"],
-                _DEFAULT_SETTINGS["sell_qty"], _DEFAULT_SETTINGS["commission_rate"],
+                _DEFAULT_SETTINGS["sell_qty"], _DEFAULT_SETTINGS["sell_mode"],
+                _DEFAULT_SETTINGS["commission_rate"],
                 _DEFAULT_SETTINGS["min_commission"], _DEFAULT_SETTINGS["stamp_tax_rate"],
                 _DEFAULT_SETTINGS["transfer_fee_rate"], _DEFAULT_SETTINGS["slippage"],
             ),
@@ -147,12 +154,13 @@ def save_settings(values: dict) -> None:
     current.update({k: v for k, v in values.items() if k in current})
     with _LOCK, closing(_open()) as conn:
         conn.execute(
-            "UPDATE settings SET initial_cash=?, buy_qty=?, sell_qty=?, "
+            "UPDATE settings SET initial_cash=?, buy_qty=?, sell_qty=?, sell_mode=?, "
             "commission_rate=?, min_commission=?, stamp_tax_rate=?, "
             "transfer_fee_rate=?, slippage=? WHERE id=1",
             (
                 float(current["initial_cash"]), int(current["buy_qty"]),
-                int(current["sell_qty"]), float(current["commission_rate"]),
+                int(current["sell_qty"]), str(current["sell_mode"]),
+                float(current["commission_rate"]),
                 float(current["min_commission"]), float(current["stamp_tax_rate"]),
                 float(current["transfer_fee_rate"]), float(current["slippage"]),
             ),
@@ -416,7 +424,11 @@ def execute_signals(mode: str, entries: list[dict],
                 if not pos:
                     results.append({"skip": "无持仓", "strategy": strategy, "code": code})
                     continue
-                qty = min(int(settings["sell_qty"]), int(pos["available"]))
+                available = int(pos["available"])
+                if str(settings.get("sell_mode", "全部可用")) == "全部可用":
+                    qty = available
+                else:
+                    qty = min(int(settings["sell_qty"]), available)
                 if qty <= 0:
                     results.append({"skip": "T+1 无可卖数量", "strategy": strategy, "code": code})
                     continue
