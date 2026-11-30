@@ -158,6 +158,16 @@ def color_of(value) -> str:
     return UP_COLOR if value > 0 else DOWN_COLOR if value < 0 else FLAT_COLOR
 
 
+def contrast_text_color(hex_color: str) -> str:
+    rgb = hex_color.lstrip("#")
+    try:
+        r, g, b = int(rgb[0:2], 16), int(rgb[2:4], 16), int(rgb[4:6], 16)
+    except (ValueError, IndexError):
+        return "#111111"
+    luminance = 0.299 * r + 0.587 * g + 0.114 * b
+    return "#ffffff" if luminance < 150 else "#111111"
+
+
 def is_trading_time(now: dt.datetime | None = None) -> bool:
     """A 股交易时段（工作日 09:30-11:30、13:00-15:00）。"""
     now = now or dt.datetime.now()
@@ -1948,6 +1958,16 @@ def _paper_orders_table(orders: list[dict], mode: str) -> None:
     )
 
 
+def _paper_metric_card(label: str, value: str, color: str = "#111111") -> str:
+    return (
+        "<div style='border:1px solid #ececec;border-radius:10px;padding:10px 12px;"
+        "background:#fff;height:100%'>"
+        f"<div style='color:#8a8f98;font-size:0.82rem;white-space:nowrap'>{label}</div>"
+        f"<div style='color:{color};font-size:1.22rem;font-weight:700;"
+        f"line-height:1.5;white-space:nowrap'>{value}</div></div>"
+    )
+
+
 def render_paper_account(mode: str, strategy: str) -> None:
     account = paper_db.get_account(mode, strategy)
     if not account:
@@ -1964,13 +1984,42 @@ def render_paper_account(mode: str, strategy: str) -> None:
     initial = float(account.get("initial_asset") or account["initial_cash"]) or 1.0
     return_rate = (total - initial) / initial * 100
 
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    m1.metric("总资产", f"{total:,.2f}")
-    m2.metric("可用现金", f"{float(account['cash']):,.2f}")
-    m3.metric("持仓市值", f"{market_value:,.2f}")
-    m4.metric("浮动盈亏", f"{floating:+,.2f}")
-    m5.metric("已实现盈亏", f"{float(account['realized_pnl']):+,.2f}")
-    m6.metric("收益率", f"{return_rate:+.2f}%")
+    floating_color = (
+        UP_COLOR if floating > 0 else DOWN_COLOR if floating < 0 else FLAT_COLOR
+    )
+    realized = float(account["realized_pnl"])
+    realized_color = (
+        UP_COLOR if realized > 0 else DOWN_COLOR if realized < 0 else FLAT_COLOR
+    )
+    return_color = (
+        UP_COLOR if return_rate > 0
+        else DOWN_COLOR if return_rate < 0 else FLAT_COLOR
+    )
+    row1 = st.columns(3)
+    row1[0].markdown(
+        _paper_metric_card("总资产", f"{total:,.2f}"), unsafe_allow_html=True
+    )
+    row1[1].markdown(
+        _paper_metric_card("可用现金", f"{float(account['cash']):,.2f}"),
+        unsafe_allow_html=True,
+    )
+    row1[2].markdown(
+        _paper_metric_card("持仓市值", f"{market_value:,.2f}"),
+        unsafe_allow_html=True,
+    )
+    row2 = st.columns(3)
+    row2[0].markdown(
+        _paper_metric_card("浮动盈亏", f"{floating:+,.2f}", floating_color),
+        unsafe_allow_html=True,
+    )
+    row2[1].markdown(
+        _paper_metric_card("已实现盈亏", f"{realized:+,.2f}", realized_color),
+        unsafe_allow_html=True,
+    )
+    row2[2].markdown(
+        _paper_metric_card("收益率", f"{return_rate:+.2f}%", return_color),
+        unsafe_allow_html=True,
+    )
 
     st.markdown("**持仓**")
     _paper_holdings_table(positions)
@@ -2235,6 +2284,21 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
         if not accounts:
             st.info("该账本暂无策略账户。开启模拟交易或执行盘点后生成。")
         else:
+            tab_css = ["<style>"]
+            for idx, acc in enumerate(accounts, start=1):
+                tab_bg = strategies.STRATEGY_COLORS.get(acc["strategy"], "#111111")
+                tab_fg = contrast_text_color(tab_bg)
+                tab_css.append(
+                    f".st-key-paper_panel [data-testid='stTab']:nth-of-type({idx}) "
+                    f"{{background-color:{tab_bg} !important;color:{tab_fg} !important;"
+                    "font-weight:600;border-radius:8px 8px 0 0;margin-right:6px;"
+                    "padding:6px 12px;display:flex;align-items:center;"
+                    "justify-content:center;}}"
+                    f".st-key-paper_panel [data-testid='stTab']:nth-of-type({idx}) p "
+                    f"{{color:{tab_fg} !important;}}"
+                )
+            tab_css.append("</style>")
+            st.markdown("".join(tab_css), unsafe_allow_html=True)
             tabs = st.tabs([acc["strategy"] for acc in accounts])
             for tab, acc in zip(tabs, accounts):
                 with tab:
@@ -2273,18 +2337,20 @@ def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> 
         render_system_log_panel(max(1, (len(codes) + 2) // 3))
 
 
-def main() -> None:
+def _render_header() -> int:
     title_col, refresh_col = st.columns([4.5, 1], vertical_alignment="bottom")
     with title_col:
         st.title("📈 老李股票行情助手")
     with refresh_col:
-        refresh_label = st.selectbox("自动刷新", list(REFRESH_OPTIONS.keys()), index=2)
+        refresh_label = st.selectbox(
+            "自动刷新", list(REFRESH_OPTIONS.keys()), index=2, key="refresh_label"
+        )
+    return REFRESH_OPTIONS[refresh_label]
 
-    refresh = REFRESH_OPTIONS[refresh_label]
 
+def _bootstrap_state() -> None:
     if "watchlist" not in st.session_state:
         st.session_state.watchlist = load_watchlist()
-
     if "system_logs" not in st.session_state:
         st.session_state.system_logs = []
         add_log("行情服务已连接，自选看板就绪", "info")
@@ -2292,7 +2358,6 @@ def main() -> None:
             f"策略引擎初始化完成，已注册 {len(STRATEGY_RUNNERS)} 个量化策略",
             "debug",
         )
-
     if not st.session_state.get("store_ready"):
         try:
             storage_backup.delete_temp_files()
@@ -2304,6 +2369,11 @@ def main() -> None:
             st.session_state["store_ready"] = True
         except Exception as exc:
             add_log(f"交易数据文件创建失败：{exc}", "debug")
+
+
+def page_market() -> None:
+    refresh = _render_header()
+    _bootstrap_state()
 
     if "index_snapshot" not in st.session_state:
         st.session_state["index_snapshot"] = collect_index_snapshot()
@@ -2366,7 +2436,6 @@ def main() -> None:
     st.session_state["panel_params"] = (chart_type, period_label, range_label)
     ensure_watch_snapshot(chart_type, period_label, range_label)
     watch_panel(chart_type, period_label, range_label)
-    render_paper_panel(stock_index)
 
     # 页面渲染完成后再执行耗时的数据刷新，避免整页发白
     if refresh:
@@ -2382,5 +2451,33 @@ def main() -> None:
         st.rerun(scope="app")
 
 
+def page_paper() -> None:
+    refresh = _render_header()
+    _bootstrap_state()
+    if not st.session_state.get("panel_params"):
+        st.session_state["panel_params"] = ("K线", "日K", "1年")
+
+    if refresh:
+        refresh_frag = st.fragment(refresh_snapshots, run_every=refresh)
+    else:
+        refresh_snapshots()
+        refresh_frag = None
+
+    try:
+        stock_index = get_stock_index()
+    except Exception:
+        stock_index = pd.DataFrame(columns=["代码", "名称", "首字母"])
+
+    render_paper_panel(stock_index)
+
+    # 模拟盘页面也需要后台刷新，驱动实时/AI 模拟交易
+    if refresh_frag:
+        refresh_frag()
+
+
 if __name__ == "__main__":
-    main()
+    navigation = st.navigation([
+        st.Page(page_market, title="股市行情", icon=":material/candlestick_chart:", default=True),
+        st.Page(page_paper, title="模拟盘", icon=":material/account_balance_wallet:"),
+    ])
+    navigation.run()
