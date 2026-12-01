@@ -7,6 +7,7 @@
 """
 
 import datetime as dt
+import hashlib
 import html
 import json
 import os
@@ -797,7 +798,9 @@ def apply_sort_order(stock_index: pd.DataFrame) -> None:
             "font-size:0.9rem;background:#eef1f6;color:#333;white-space:nowrap;"
             "box-shadow:none}"
         ),
-        key="watch_sort",
+        key="watch_sort_" + hashlib.md5(
+            ",".join(sorted(codes)).encode("utf-8")
+        ).hexdigest()[:10],
     )
     new_codes = reorder_codes(sorted_labels, labels, label_to_code, codes)
     if new_codes != codes:
