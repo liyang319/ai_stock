@@ -1967,6 +1967,8 @@ def _paper_orders_table(orders: list[dict], mode: str) -> None:
         rows.append(
             f"<tr><td style='{td}'>{order['trade_date']}</td>"
             f"<td style='{td}'>{order['signal_time'] or ''}</td>"
+            f"<td style='{td}'>{html.escape(str(order.get('stock') or ''))}</td>"
+            f"<td style='{td}'>{html.escape(str(order.get('code') or ''))}</td>"
             f"<td style='{td};color:{color};font-weight:600'>{action}</td>"
             f"<td style='{td}'>{float(order['price']):.2f}</td>"
             f"<td style='{td}'>{int(order['quantity'])}</td>"
@@ -1975,7 +1977,8 @@ def _paper_orders_table(orders: list[dict], mode: str) -> None:
             f"<td style='{td}'>{mode}</td></tr>"
         )
     _paper_table(
-        ["交易日期", "交易时间", "买卖", "价格", "数量", "金额", "费用", "账本"],
+        ["交易日期", "交易时间", "股票", "代码", "买卖", "价格",
+         "数量", "金额", "费用", "账本"],
         rows,
     )
 
@@ -2243,6 +2246,10 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
         ):
             if running:
                 st.session_state["sim_running"] = False
+                try:
+                    paper_db.set_sim_running(False)
+                except Exception:
+                    pass
                 st.session_state["paper_msg"] = "已停止模拟交易"
             elif not selected:
                 st.session_state["paper_msg"] = "请先在上方「量化策略」中勾选策略"
@@ -2254,6 +2261,10 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
                         dt.date.today().strftime("%Y-%m-%d"),
                     )
                     st.session_state["sim_running"] = True
+                    try:
+                        paper_db.set_sim_running(True)
+                    except Exception:
+                        pass
                     st.session_state["paper_msg"] = (
                         f"已开启模拟交易：{len(selected)} 个策略（实时账本）"
                     )
@@ -2388,6 +2399,12 @@ def _bootstrap_state() -> None:
             st.session_state["store_ready"] = True
         except Exception as exc:
             add_log(f"交易数据文件创建失败：{exc}", "debug")
+
+    if "sim_running" not in st.session_state:
+        try:
+            st.session_state["sim_running"] = paper_db.get_sim_running()
+        except Exception:
+            st.session_state["sim_running"] = False
 
 
 def page_market() -> None:

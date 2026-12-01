@@ -23,6 +23,7 @@ _DEFAULT_SETTINGS = {
     "buy_qty": 500,
     "sell_qty": 500,
     "sell_mode": "全部可用",
+    "sim_running": 0,
     "commission_rate": 0.00025,
     "min_commission": 5.0,
     "stamp_tax_rate": 0.0005,
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS settings (
     buy_qty INTEGER NOT NULL,
     sell_qty INTEGER NOT NULL,
     sell_mode TEXT NOT NULL DEFAULT '全部可用',
+    sim_running INTEGER NOT NULL DEFAULT 0,
     commission_rate REAL NOT NULL,
     min_commission REAL NOT NULL,
     stamp_tax_rate REAL NOT NULL,
@@ -117,6 +119,9 @@ def _open():
     if "sell_mode" not in setting_cols:
         conn.execute("ALTER TABLE settings ADD COLUMN sell_mode TEXT DEFAULT '全部可用'")
         conn.execute("UPDATE settings SET sell_mode='全部可用' WHERE sell_mode IS NULL OR sell_mode=''")
+    if "sim_running" not in setting_cols:
+        conn.execute("ALTER TABLE settings ADD COLUMN sim_running INTEGER DEFAULT 0")
+        conn.execute("UPDATE settings SET sim_running=0 WHERE sim_running IS NULL")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
     if "initial_asset" not in cols:
         conn.execute("ALTER TABLE accounts ADD COLUMN initial_asset REAL DEFAULT 0")
@@ -125,12 +130,12 @@ def _open():
     if row["n"] == 0:
         conn.execute(
             "INSERT INTO settings (id, initial_cash, buy_qty, sell_qty, sell_mode, "
-            "commission_rate, min_commission, stamp_tax_rate, transfer_fee_rate, slippage) "
-            "VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "sim_running, commission_rate, min_commission, stamp_tax_rate, "
+            "transfer_fee_rate, slippage) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 _DEFAULT_SETTINGS["initial_cash"], _DEFAULT_SETTINGS["buy_qty"],
                 _DEFAULT_SETTINGS["sell_qty"], _DEFAULT_SETTINGS["sell_mode"],
-                _DEFAULT_SETTINGS["commission_rate"],
+                _DEFAULT_SETTINGS["sim_running"], _DEFAULT_SETTINGS["commission_rate"],
                 _DEFAULT_SETTINGS["min_commission"], _DEFAULT_SETTINGS["stamp_tax_rate"],
                 _DEFAULT_SETTINGS["transfer_fee_rate"], _DEFAULT_SETTINGS["slippage"],
             ),
@@ -155,15 +160,30 @@ def save_settings(values: dict) -> None:
     with _LOCK, closing(_open()) as conn:
         conn.execute(
             "UPDATE settings SET initial_cash=?, buy_qty=?, sell_qty=?, sell_mode=?, "
-            "commission_rate=?, min_commission=?, stamp_tax_rate=?, "
+            "sim_running=?, commission_rate=?, min_commission=?, stamp_tax_rate=?, "
             "transfer_fee_rate=?, slippage=? WHERE id=1",
             (
                 float(current["initial_cash"]), int(current["buy_qty"]),
                 int(current["sell_qty"]), str(current["sell_mode"]),
-                float(current["commission_rate"]),
+                int(current.get("sim_running") or 0), float(current["commission_rate"]),
                 float(current["min_commission"]), float(current["stamp_tax_rate"]),
                 float(current["transfer_fee_rate"]), float(current["slippage"]),
             ),
+        )
+        conn.commit()
+
+
+def get_sim_running() -> bool:
+    with closing(_open()) as conn:
+        row = conn.execute("SELECT sim_running FROM settings WHERE id=1").fetchone()
+    return bool(row["sim_running"]) if row else False
+
+
+def set_sim_running(value: bool) -> None:
+    with _LOCK, closing(_open()) as conn:
+        conn.execute(
+            "UPDATE settings SET sim_running=? WHERE id=1",
+            (1 if value else 0,),
         )
         conn.commit()
 
