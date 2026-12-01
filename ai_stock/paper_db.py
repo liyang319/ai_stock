@@ -384,7 +384,12 @@ def execute_signals(mode: str, entries: list[dict],
                 "SELECT * FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
             ).fetchone()
             if not account:
-                _create_account(conn, mode, strategy, trade_date)
+                prev_map = {
+                    str(e.get("code")): float(e["prev_close"])
+                    for e in entries
+                    if e.get("code") and e.get("prev_close")
+                }
+                _create_account(conn, mode, strategy, trade_date, prev_map)
                 account = conn.execute(
                     "SELECT * FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
                 ).fetchone()
@@ -459,11 +464,13 @@ def execute_signals(mode: str, entries: list[dict],
                     )
                 else:
                     cost = (amount + total_fee) / qty
+                    prev_close = float(entry.get("prev_close") or price)
                     conn.execute(
                         "INSERT INTO positions (mode, strategy, code, stock, quantity, "
-                        "available, avg_cost, last_price, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)",
-                        (mode, strategy, code, stock, qty, cost, price, now),
+                        "available, avg_cost, last_price, prev_close, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                        (mode, strategy, code, stock, qty, cost, price,
+                         prev_close, now),
                     )
             else:
                 if not pos:

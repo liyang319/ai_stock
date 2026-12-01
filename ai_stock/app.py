@@ -1129,9 +1129,15 @@ def run_enabled_strategies(snapshot: dict) -> None:
                 color=color,
             )
             if price is not None:
+                prev_close_value = None
+                if not spot.empty and "昨收" in spot.columns:
+                    spot_row = spot[spot["代码"].astype(str) == code]
+                    if not spot_row.empty:
+                        prev_close_value = to_float(spot_row.iloc[0].get("昨收"))
                 trade_entries.append({
                     "strategy": strategy,
                     "code": code,
+                    "prev_close": prev_close_value,
                     "stock": stock_name,
                     "action": action,
                     "price": price,
@@ -1179,7 +1185,7 @@ def load_kline_before(code: str, trade_day: dt.date) -> pd.DataFrame:
 
 
 def _add_replay_entry(strategy, color, stock_name, code, action, price, when,
-                      trade_date, logged, entries) -> None:
+                      trade_date, logged, entries, prev_close=None) -> None:
     log_key = f"{strategy}-{code}-{action}-{trade_date}-{SOURCE_REPLAY}"
     if log_key not in logged:
         logged.add(log_key)
@@ -1201,6 +1207,7 @@ def _add_replay_entry(strategy, color, stock_name, code, action, price, when,
         "time": when,
         "date": trade_date,
         "source": SOURCE_REPLAY,
+        "prev_close": prev_close,
     })
 
 
@@ -1272,11 +1279,13 @@ def run_replay(target_date: dt.date) -> dict:
                 _add_replay_entry(
                     strategy, color, stock_name, code, action, price,
                     "15:00:00", trade_date, logged, entries,
+                    prev_close=price,
                 )
             continue
 
         # 分钟级回放：历史日 K + 当日盘中演进的 K 线
         result["minute"] += 1
+        prev_close_bar = to_float(history["收盘"].iloc[-1])
         day_open = float(minutes["开盘"].iloc[0])
         highs = minutes["最高"].cummax().tolist()
         lows = minutes["最低"].cummin().tolist()
@@ -1318,6 +1327,7 @@ def run_replay(target_date: dt.date) -> dict:
                 _add_replay_entry(
                     strategy, color, stock_name, code, action, price,
                     times[i], trade_date, logged, entries,
+                    prev_close=prev_close_bar,
                 )
 
     result["computed"] = len(entries)
@@ -1958,7 +1968,9 @@ def _paper_holdings_table(positions: list[dict]) -> None:
         avail = int(pos["available"])
         cost = float(pos["avg_cost"])
         last = float(pos["last_price"])
-        prev_close = float(pos.get("prev_close") or cost)
+        prev_close = float(pos.get("prev_close") or 0)
+        if prev_close <= 0:
+            prev_close = last
         market = qty * last
         pnl = (last - cost) * qty
         today_pnl = (last - prev_close) * qty
