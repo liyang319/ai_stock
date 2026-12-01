@@ -75,6 +75,7 @@ CREATE TABLE IF NOT EXISTS positions (
     available INTEGER NOT NULL DEFAULT 0,
     avg_cost REAL NOT NULL DEFAULT 0,
     last_price REAL NOT NULL DEFAULT 0,
+    prev_close REAL NOT NULL DEFAULT 0,
     updated_at TEXT,
     UNIQUE(mode, strategy, code)
 );
@@ -122,6 +123,10 @@ def _open():
     if "sim_running" not in setting_cols:
         conn.execute("ALTER TABLE settings ADD COLUMN sim_running INTEGER DEFAULT 0")
         conn.execute("UPDATE settings SET sim_running=0 WHERE sim_running IS NULL")
+    pos_cols = [r[1] for r in conn.execute("PRAGMA table_info(positions)")]
+    if "prev_close" not in pos_cols:
+        conn.execute("ALTER TABLE positions ADD COLUMN prev_close REAL DEFAULT 0")
+        conn.execute("UPDATE positions SET prev_close=avg_cost WHERE prev_close IS NULL OR prev_close=0")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
     if "initial_asset" not in cols:
         conn.execute("ALTER TABLE accounts ADD COLUMN initial_asset REAL DEFAULT 0")
@@ -210,7 +215,8 @@ def save_base_positions(rows: list[dict]) -> None:
         conn.commit()
 
 
-def _create_account(conn, mode: str, strategy: str, first_date: str) -> None:
+def _create_account(conn, mode: str, strategy: str, first_date: str,
+                    prev_close_map: dict | None = None) -> None:
     settings = {k: conn.execute("SELECT * FROM settings WHERE id=1").fetchone()[k]
                 for k in _DEFAULT_SETTINGS}
     initial = float(settings["initial_cash"])
@@ -231,24 +237,27 @@ def _create_account(conn, mode: str, strategy: str, first_date: str) -> None:
         if qty <= 0:
             continue
         cost = float(row["cost"] or 0)
+        prev = float((prev_close_map or {}).get(row["code"], cost) or cost)
         conn.execute(
             "INSERT INTO positions (mode, strategy, code, stock, quantity, available, "
-            "avg_cost, last_price, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "avg_cost, last_price, prev_close, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (mode, strategy, row["code"], row["stock"], qty, qty, cost, cost,
-             dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+             prev, dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
         market_value += qty * cost
     _snapshot_equity(conn, mode, strategy, first_date, initial, market_value)
 
 
-def create_accounts_for(mode: str, strategies: list[str], trade_date: str) -> None:
+def create_accounts_for(mode: str, strategies: list[str], trade_date: str,
+                        prev_close_map: dict | None = None) -> None:
     with _LOCK, closing(_open()) as conn:
         for strategy in strategies:
             exists = conn.execute(
                 "SELECT 1 FROM accounts WHERE mode=? AND strategy=?", (mode, strategy)
             ).fetchone()
             if not exists:
-                _create_account(conn, mode, strategy, trade_date)
+                _create_account(conn, mode, strategy, trade_date, prev_close_map)
         conn.commit()
 
 
@@ -261,11 +270,26 @@ def list_accounts(mode: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def mark_prices(mode: str, price_map: dict) -> None:
-    """用最新价刷新该账本全部持仓的最新价（用于市值/浮动盈亏）。"""
+def mark_prices(mode: str, price_map: dict, trade_date: str | None = None) -> None:
+    """用最新价刷新持仓；若日期变化，先把昨收滚动为前一交易日最新价。"""
     if not price_map:
         return
     with _LOCK, closing(_open()) as conn:
+        if trade_date:
+            accounts = conn.execute(
+                "SELECT strategy, last_date FROM accounts WHERE mode=?", (mode,)
+            ).fetchall()
+            for acc in accounts:
+                if trade_date > (acc["last_date"] or ""):
+                    conn.execute(
+                        "UPDATE positions SET available=quantity, prev_close=last_price "
+                        "WHERE mode=? AND strategy=?",
+                        (mode, acc["strategy"]),
+                    )
+                    conn.execute(
+                        "UPDATE accounts SET last_date=? WHERE mode=? AND strategy=?",
+                        (trade_date, mode, acc["strategy"]),
+                    )
         for code, price in price_map.items():
             if price and price > 0:
                 conn.execute(
@@ -286,7 +310,7 @@ def get_account(mode: str, strategy: str):
 def get_positions(mode: str, strategy: str) -> list[dict]:
     with closing(_open()) as conn:
         rows = conn.execute(
-            "SELECT code, stock, quantity, available, avg_cost, last_price "
+            "SELECT code, stock, quantity, available, avg_cost, last_price, prev_close "
             "FROM positions WHERE mode=? AND strategy=? ORDER BY code",
             (mode, strategy),
         ).fetchall()
@@ -367,7 +391,8 @@ def execute_signals(mode: str, entries: list[dict],
             # 交易日切换：解锁 T+1 可用数量
             if trade_date > (account["last_date"] or ""):
                 conn.execute(
-                    "UPDATE positions SET available=quantity WHERE mode=? AND strategy=?",
+                    "UPDATE positions SET available=quantity, prev_close=last_price "
+                    "WHERE mode=? AND strategy=?",
                     (mode, strategy),
                 )
                 conn.execute(
@@ -494,7 +519,8 @@ def execute_signals(mode: str, entries: list[dict],
     return results
 
 
-def reset_account(mode: str, strategy: str, trade_date: str) -> None:
+def reset_account(mode: str, strategy: str, trade_date: str,
+                  prev_close_map: dict | None = None) -> None:
     """恢复初始资金 + 基础持仓（清空该账户成交与权益历史）。"""
     with _LOCK, closing(_open()) as conn:
         for table in ("orders", "equity", "positions", "accounts"):
@@ -502,7 +528,7 @@ def reset_account(mode: str, strategy: str, trade_date: str) -> None:
                 conn.execute("DELETE FROM accounts WHERE mode=? AND strategy=?", (mode, strategy))
             else:
                 conn.execute(f"DELETE FROM {table} WHERE mode=? AND strategy=?", (mode, strategy))
-        _create_account(conn, mode, strategy, trade_date)
+        _create_account(conn, mode, strategy, trade_date, prev_close_map)
         conn.commit()
 
 

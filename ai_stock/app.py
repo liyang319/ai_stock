@@ -1931,6 +1931,26 @@ def _paper_table(headers: list[str], rows: list[str]) -> None:
     )
 
 
+def _paper_live_price_maps() -> tuple[dict, dict]:
+    """从行情快照取最新价与昨收价（模拟盘实时账本使用）。"""
+    snapshot = st.session_state.get("watch_snapshot", {}).get("spot", pd.DataFrame())
+    if snapshot.empty or "最新价" not in snapshot.columns:
+        return {}, {}
+    latest, prev = {}, {}
+    codes = snapshot["代码"].astype(str)
+    prices = pd.to_numeric(snapshot["最新价"], errors="coerce")
+    prevs = (
+        pd.to_numeric(snapshot["昨收"], errors="coerce")
+        if "昨收" in snapshot.columns else pd.Series(dtype=float)
+    )
+    for idx, (code, price) in enumerate(zip(codes, prices)):
+        if pd.notna(price) and price > 0:
+            latest[code] = float(price)
+        if len(prevs) > idx and pd.notna(prevs.iloc[idx]) and prevs.iloc[idx] > 0:
+            prev[code] = float(prevs.iloc[idx])
+    return latest, prev
+
+
 def _paper_holdings_table(positions: list[dict]) -> None:
     rows = []
     for idx, pos in enumerate(positions):
@@ -1938,9 +1958,14 @@ def _paper_holdings_table(positions: list[dict]) -> None:
         avail = int(pos["available"])
         cost = float(pos["avg_cost"])
         last = float(pos["last_price"])
+        prev_close = float(pos.get("prev_close") or cost)
         market = qty * last
         pnl = (last - cost) * qty
+        today_pnl = (last - prev_close) * qty
         color = UP_COLOR if pnl > 0 else DOWN_COLOR if pnl < 0 else "#111111"
+        today_color = (
+            UP_COLOR if today_pnl > 0 else DOWN_COLOR if today_pnl < 0 else "#111111"
+        )
         bg = "#ffffff" if idx % 2 == 0 else "#fafbfc"
         td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
         rows.append(
@@ -1948,11 +1973,14 @@ def _paper_holdings_table(positions: list[dict]) -> None:
             f"<td style='{td}'>{html.escape(str(pos['stock'] or ''))}</td>"
             f"<td style='{td}'>{qty}</td><td style='{td}'>{avail}</td>"
             f"<td style='{td}'>{cost:.2f}</td><td style='{td}'>{last:.2f}</td>"
+            f"<td style='{td};color:{today_color};font-weight:600'>"
+            f"{today_pnl:+,.2f}</td>"
             f"<td style='{td}'>{market:,.2f}</td>"
             f"<td style='{td};color:{color};font-weight:600'>{pnl:+,.2f}</td></tr>"
         )
     _paper_table(
-        ["代码", "股票", "持仓数量", "可用数量", "成本价", "最新价", "市值", "浮动盈亏"],
+        ["代码", "股票", "持仓数量", "可用数量", "成本价", "最新价",
+         "今日盈亏", "市值", "浮动盈亏"],
         rows,
     )
 
@@ -2068,8 +2096,10 @@ def _dialog_reset_paper(mode: str, strategy: str) -> None:
     if c1.button("确认复位", type="primary", key=f"confirm_reset_{mode}_{strategy}",
                  width="stretch"):
         try:
+            _, prev_prices = _paper_live_price_maps()
             paper_db.reset_account(
-                mode, strategy, dt.date.today().strftime("%Y-%m-%d")
+                mode, strategy, dt.date.today().strftime("%Y-%m-%d"),
+                prev_prices if mode == paper_db.MODE_LIVE else None,
             )
             msg = f"已复位账户：{strategy}"
         except Exception as exc:
@@ -2256,9 +2286,11 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
             else:
                 try:
                     _save_params()
+                    _, prev_prices = _paper_live_price_maps()
                     paper_db.create_accounts_for(
                         paper_db.MODE_LIVE, selected,
                         dt.date.today().strftime("%Y-%m-%d"),
+                        prev_prices,
                     )
                     st.session_state["sim_running"] = True
                     try:
@@ -2289,22 +2321,14 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
         st.caption("开启/停止控制实时账本；回放账本由「盘点数据」自动更新。")
 
         if mode == paper_db.MODE_LIVE:
-            snapshot_spot = st.session_state.get("watch_snapshot", {}).get(
-                "spot", pd.DataFrame()
-            )
-            if not snapshot_spot.empty and "最新价" in snapshot_spot.columns:
-                live_prices = {
-                    str(code): float(price)
-                    for code, price in zip(
-                        snapshot_spot["代码"].astype(str),
-                        pd.to_numeric(snapshot_spot["最新价"], errors="coerce"),
-                    )
-                    if pd.notna(price) and price > 0
-                }
-                try:
-                    paper_db.mark_prices(paper_db.MODE_LIVE, live_prices)
-                except Exception:
-                    pass
+            live_prices, prev_prices = _paper_live_price_maps()
+            try:
+                paper_db.mark_prices(
+                    paper_db.MODE_LIVE, live_prices,
+                    dt.date.today().strftime("%Y-%m-%d"),
+                )
+            except Exception:
+                pass
 
         if mode == paper_db.MODE_REPLAY:
             if st.button("重置回放账本", key="reset_replay_btn", width=BTN_WIDTH):
