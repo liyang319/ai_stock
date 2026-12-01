@@ -1090,13 +1090,12 @@ def run_enabled_strategies(snapshot: dict) -> None:
         names = dict(zip(spot["代码"].astype(str), spot["名称"].astype(str)))
     seen = st.session_state.setdefault("strategy_signal_keys", set())
     trade_entries = []
+    enabled = set(selected_strategies())
+    if not enabled:
+        return
 
     for strategy, signal_fn in STRATEGY_RUNNERS.items():
-        try:
-            idx = QUANT_STRATEGIES.index(strategy)
-        except ValueError:
-            continue
-        if not st.session_state.get(f"strategy_{idx}"):
+        if strategy not in enabled:
             continue
         color = strategies.STRATEGY_COLORS.get(strategy)
         for code in codes:
@@ -1229,10 +1228,10 @@ def run_replay(target_date: dt.date) -> dict:
     entries = []
     trade_date = target_date.strftime("%Y-%m-%d")
 
+    chosen = set(selected_strategies())
     enabled = []
     for strategy, signal_fn in STRATEGY_RUNNERS.items():
-        idx = QUANT_STRATEGIES.index(strategy)
-        if st.session_state.get(f"strategy_{idx}"):
+        if strategy in chosen:
             enabled.append((strategy, signal_fn, strategies.STRATEGY_COLORS[strategy]))
     if not enabled:
         return result
@@ -1571,10 +1570,32 @@ def render_system_log_panel(rows: int = 1) -> None:
             st.markdown("".join(rows), unsafe_allow_html=True)
 
 
+def selected_strategies() -> list[str]:
+    """从持久化状态读取已勾选策略（跨页面导航不丢失）。"""
+    flags = st.session_state.get("strategy_selected")
+    if not isinstance(flags, list) or len(flags) != len(QUANT_STRATEGIES):
+        flags = [True] * len(QUANT_STRATEGIES)
+        st.session_state["strategy_selected"] = flags
+    return [QUANT_STRATEGIES[i] for i, on in enumerate(flags) if on]
+
+
+def _sync_strategy_selection() -> None:
+    """把 checkbox 控件状态同步到持久化的 strategy_selected。"""
+    flags = st.session_state.get("strategy_selected")
+    if not isinstance(flags, list) or len(flags) != len(QUANT_STRATEGIES):
+        flags = [True] * len(QUANT_STRATEGIES)
+    for i in range(len(QUANT_STRATEGIES)):
+        key = f"strategy_{i}"
+        if key in st.session_state:
+            flags[i] = bool(st.session_state[key])
+    st.session_state["strategy_selected"] = flags
+
+
 def _toggle_all_strategies() -> None:
     value = bool(st.session_state.get("select_all_strategies"))
     for i in range(len(QUANT_STRATEGIES)):
         st.session_state[f"strategy_{i}"] = value
+    st.session_state["strategy_selected"] = [value] * len(QUANT_STRATEGIES)
 
 
 def _do_backup() -> str:
@@ -1679,10 +1700,9 @@ def render_quant_strategy_box() -> None:
     with st.container(border=True, key="quant_strategies"):
         st.subheader("量化策略")
         st.caption("勾选需要关注的策略，交易信号将显示在右侧系统日志中")
-        all_selected = all(
-            st.session_state.get(f"strategy_{i}", False)
-            for i in range(len(QUANT_STRATEGIES))
-        )
+        _sync_strategy_selection()
+        flags = st.session_state["strategy_selected"]
+        all_selected = all(flags)
         # 全选框状态与各策略勾选情况保持一致
         st.session_state["select_all_strategies"] = all_selected
         st.checkbox(
@@ -1699,16 +1719,15 @@ def render_quant_strategy_box() -> None:
             cols = st.columns(widths, vertical_alignment="center")
             for j, name in enumerate(names):
                 idx = start + j
-                cols[j * 2].checkbox(name, key=f"strategy_{idx}")
+                cols[j * 2].checkbox(
+                    name, value=bool(flags[idx]), key=f"strategy_{idx}"
+                )
                 color = strategies.STRATEGY_COLORS[name]
                 cols[j * 2 + 1].markdown(
                     f"<span style='color:{color};font-size:1rem'>●</span>",
                     unsafe_allow_html=True,
                 )
-        selected = [
-            QUANT_STRATEGIES[i] for i in range(len(QUANT_STRATEGIES))
-            if st.session_state.get(f"strategy_{i}")
-        ]
+        selected = selected_strategies()
         if selected:
             chips = "　".join(
                 f"<span style='color:{strategies.STRATEGY_COLORS[name]}'>●</span>"
@@ -2101,10 +2120,7 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
             "账本", ["实时模拟", "回放账本"], horizontal=True, key="paper_mode"
         )
         mode = paper_db.MODE_LIVE if mode_label == "实时模拟" else paper_db.MODE_REPLAY
-        selected = [
-            QUANT_STRATEGIES[i] for i in range(len(QUANT_STRATEGIES))
-            if st.session_state.get(f"strategy_{i}")
-        ]
+        selected = selected_strategies()
         running = bool(st.session_state.get("sim_running"))
 
         st.markdown("**基础仓位设置**（作为所有策略账户的初始持仓模板）")
@@ -2421,10 +2437,28 @@ def page_market() -> None:
             st.caption("无匹配股票" if query.strip() else "输入代码或名称首字母，再从「匹配结果」中选择后点击添加")
 
         c1, c2, c3 = st.columns([1.4, 1, 1])
-        chart_type = c1.radio("图表类型", ["K线", "分时"], horizontal=True)
+        chart_options = ["K线", "分时"]
+        saved_chart = st.session_state.get("market_chart_type", "K线")
+        chart_type = c1.radio(
+            "图表类型", chart_options, horizontal=True,
+            index=chart_options.index(saved_chart) if saved_chart in chart_options else 0,
+        )
+        st.session_state["market_chart_type"] = chart_type
         is_kline = chart_type == "K线"
-        period_label = c2.selectbox("K线周期", list(PERIODS.keys()), disabled=not is_kline)
-        range_label = c3.selectbox("时间范围", list(RANGES.keys()), index=2, disabled=not is_kline)
+        period_options = list(PERIODS.keys())
+        saved_period = st.session_state.get("market_period", "日K")
+        period_label = c2.selectbox(
+            "K线周期", period_options, disabled=not is_kline,
+            index=period_options.index(saved_period) if saved_period in period_options else 0,
+        )
+        st.session_state["market_period"] = period_label
+        range_options = list(RANGES.keys())
+        saved_range = st.session_state.get("market_range", "1年")
+        range_label = c3.selectbox(
+            "时间范围", range_options, disabled=not is_kline,
+            index=range_options.index(saved_range) if saved_range in range_options else 2,
+        )
+        st.session_state["market_range"] = range_label
 
         if len(st.session_state.watchlist) >= 2:
             st.caption("拖动下方标签可调整自选看板顺序")
