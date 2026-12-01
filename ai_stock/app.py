@@ -2161,6 +2161,29 @@ def _dialog_reset_replay() -> None:
         st.rerun()
 
 
+@st.dialog("确认复位所有账户")
+def _dialog_reset_all_paper() -> None:
+    st.warning(
+        "将把所有策略账户（实时 + 回放账本）恢复为初始资金 + 当前基础持仓，"
+        "并清空对应的成交与权益历史。"
+    )
+    c1, c2 = st.columns(2)
+    if c1.button("确认复位所有", type="primary", key="confirm_reset_all_paper",
+                 width="stretch"):
+        try:
+            _, prev_prices = _paper_live_price_maps()
+            count = paper_db.reset_all_accounts(
+                dt.date.today().strftime("%Y-%m-%d"), prev_prices
+            )
+            msg = f"已复位 {count} 个模拟账户"
+        except Exception as exc:
+            msg = f"复位失败：{exc}"
+        st.session_state["paper_msg"] = msg
+        st.rerun(scope="app")
+    if c2.button("取消", key="cancel_reset_all_paper", width="stretch"):
+        st.rerun()
+
+
 @st.fragment
 def render_paper_panel(stock_index: pd.DataFrame) -> None:
     with st.container(border=True, key="paper_panel"):
@@ -2284,7 +2307,9 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
             st.rerun()
 
         st.divider()
-        toggle_col, status_col = st.columns([1, 3], vertical_alignment="center")
+        toggle_col, status_col, reset_col = st.columns(
+            [1, 2.6, 1], vertical_alignment="center"
+        )
         if toggle_col.button(
             "停止模拟交易" if running else "开启模拟交易",
             key="sim_toggle_btn",
@@ -2335,6 +2360,14 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
             f"状态：<span style='color:{color};font-weight:600'>{status}</span>",
             unsafe_allow_html=True,
         )
+        with reset_col:
+            with st.container(horizontal=True, horizontal_alignment="right"):
+                if st.button("复位所有账户", key="paper_reset_all_btn", width=BTN_WIDTH):
+                    try:
+                        _save_params()
+                    except Exception:
+                        pass
+                    _dialog_reset_all_paper()
         st.caption("开启/停止控制实时账本；回放账本由「盘点数据」自动更新。")
 
         if mode == paper_db.MODE_LIVE:

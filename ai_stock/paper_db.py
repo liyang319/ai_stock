@@ -483,7 +483,7 @@ def execute_signals(mode: str, entries: list[dict],
                          prev_close, now),
                     )
             else:
-                if not pos:
+                if not pos or int(pos["quantity"]) <= 0:
                     results.append({"skip": "无持仓", "strategy": strategy, "code": code})
                     continue
                 available = int(pos["available"])
@@ -500,15 +500,13 @@ def execute_signals(mode: str, entries: list[dict],
                 cash += amount - total_fee
                 realized = float(account["realized_pnl"]) + (
                     price - float(pos["avg_cost"])) * qty - total_fee
-                new_qty = int(pos["quantity"]) - qty
-                if new_qty <= 0:
-                    conn.execute("DELETE FROM positions WHERE id=?", (pos["id"],))
-                else:
-                    conn.execute(
-                        "UPDATE positions SET quantity=?, available=?, last_price=?, "
-                        "updated_at=? WHERE id=?",
-                        (new_qty, int(pos["available"]) - qty, price, now, pos["id"]),
-                    )
+                new_qty = max(int(pos["quantity"]) - qty, 0)
+                new_available = max(int(pos["available"]) - qty, 0)
+                conn.execute(
+                    "UPDATE positions SET quantity=?, available=?, last_price=?, "
+                    "updated_at=? WHERE id=?",
+                    (new_qty, new_available, price, now, pos["id"]),
+                )
                 conn.execute(
                     "UPDATE accounts SET realized_pnl=? WHERE mode=? AND strategy=?",
                     (realized, mode, strategy),
@@ -547,6 +545,20 @@ def reset_account(mode: str, strategy: str, trade_date: str,
                 conn.execute(f"DELETE FROM {table} WHERE mode=? AND strategy=?", (mode, strategy))
         _create_account(conn, mode, strategy, trade_date, prev_close_map)
         conn.commit()
+
+
+def reset_all_accounts(trade_date: str, prev_close_map: dict | None = None) -> int:
+    """复位所有策略账户到初始资金+基础持仓（实时与回放账本）。"""
+    with closing(_open()) as conn:
+        accounts = conn.execute(
+            "SELECT mode, strategy FROM accounts ORDER BY id"
+        ).fetchall()
+    for acc in accounts:
+        reset_account(
+            acc["mode"], acc["strategy"], trade_date,
+            prev_close_map if acc["mode"] == MODE_LIVE else None,
+        )
+    return len(accounts)
 
 
 def clear_account(mode: str, strategy: str) -> None:
