@@ -1961,14 +1961,18 @@ def _paper_live_price_maps() -> tuple[dict, dict]:
     return latest, prev
 
 
-def _paper_holdings_table(positions: list[dict]) -> None:
+def _paper_holdings_table(positions: list[dict],
+                          prev_close_map: dict | None = None) -> None:
     rows = []
     for idx, pos in enumerate(positions):
         qty = int(pos["quantity"])
         avail = int(pos["available"])
         cost = float(pos["avg_cost"])
         last = float(pos["last_price"])
-        prev_close = float(pos.get("prev_close") or 0)
+        prev_close = float(
+            (prev_close_map or {}).get(str(pos["code"]))
+            or pos.get("prev_close") or 0
+        )
         if prev_close <= 0:
             prev_close = last
         market = qty * last
@@ -2033,7 +2037,8 @@ def _paper_metric_card(label: str, value: str, color: str = "#111111") -> str:
     )
 
 
-def render_paper_account(mode: str, strategy: str) -> None:
+def render_paper_account(mode: str, strategy: str,
+                         prev_close_map: dict | None = None) -> None:
     account = paper_db.get_account(mode, strategy)
     if not account:
         st.caption("账户不存在")
@@ -2087,7 +2092,7 @@ def render_paper_account(mode: str, strategy: str) -> None:
     )
 
     st.markdown("**持仓**")
-    _paper_holdings_table(positions)
+    _paper_holdings_table(positions, prev_close_map)
     st.markdown("**成交记录**")
     _paper_orders_table(orders, mode)
 
@@ -2338,6 +2343,7 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
                 paper_db.mark_prices(
                     paper_db.MODE_LIVE, live_prices,
                     dt.date.today().strftime("%Y-%m-%d"),
+                    prev_prices,
                 )
             except Exception:
                 pass
@@ -2366,9 +2372,10 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
             tab_css.append("</style>")
             st.markdown("".join(tab_css), unsafe_allow_html=True)
             tabs = st.tabs([acc["strategy"] for acc in accounts])
+            tab_prev_map = prev_prices if mode == paper_db.MODE_LIVE else {}
             for tab, acc in zip(tabs, accounts):
                 with tab:
-                    render_paper_account(mode, acc["strategy"])
+                    render_paper_account(mode, acc["strategy"], tab_prev_map)
 
 
 def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> None:

@@ -270,9 +270,13 @@ def list_accounts(mode: str) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def mark_prices(mode: str, price_map: dict, trade_date: str | None = None) -> None:
-    """用最新价刷新持仓；若日期变化，先把昨收滚动为前一交易日最新价。"""
-    if not price_map:
+def mark_prices(mode: str, price_map: dict, trade_date: str | None = None,
+                prev_close_map: dict | None = None) -> None:
+    """用最新价刷新持仓；若日期变化，先把昨收滚动为前一交易日最新价。
+
+    同时可用行情「昨收」覆盖持仓昨收，保证今日盈亏与行情软件一致。
+    """
+    if not price_map and not prev_close_map:
         return
     with _LOCK, closing(_open()) as conn:
         if trade_date:
@@ -290,11 +294,17 @@ def mark_prices(mode: str, price_map: dict, trade_date: str | None = None) -> No
                         "UPDATE accounts SET last_date=? WHERE mode=? AND strategy=?",
                         (trade_date, mode, acc["strategy"]),
                     )
-        for code, price in price_map.items():
+        for code, price in (price_map or {}).items():
             if price and price > 0:
                 conn.execute(
                     "UPDATE positions SET last_price=? WHERE mode=? AND code=?",
                     (float(price), mode, str(code)),
+                )
+        for code, prev in (prev_close_map or {}).items():
+            if prev and float(prev) > 0:
+                conn.execute(
+                    "UPDATE positions SET prev_close=? WHERE mode=? AND code=?",
+                    (float(prev), mode, str(code)),
                 )
         conn.commit()
 
