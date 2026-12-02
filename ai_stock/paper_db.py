@@ -9,6 +9,7 @@ import os
 import sqlite3
 import threading
 from contextlib import closing
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 PAPER_DB = Path(
@@ -366,12 +367,35 @@ def _fees(settings: dict, action: str, amount: float) -> tuple[float, float, flo
     return commission, stamp, transfer
 
 
+def _limit_ratio(code: str, stock: str) -> float:
+    """涨跌停幅度：创业板/科创板 20%，北交所 30%，主板 ST 5%，其余 10%。"""
+    code = str(code or "")
+    if code.startswith(("300", "301", "688", "689")):
+        return 0.20
+    if code[:1] in ("4", "8") or code.startswith("92"):
+        return 0.30
+    if "ST" in (stock or "").upper():
+        return 0.05
+    return 0.10
+
+
+def _limit_prices(code: str, stock: str, prev_close: float) -> tuple[float, float]:
+    """按昨收价推算涨停价/跌停价（四舍五入到分）。"""
+    ratio = _limit_ratio(code, stock)
+    base = Decimal(str(prev_close))
+    up = (base * Decimal(str(1 + ratio))).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    down = (base * Decimal(str(1 - ratio))).quantize(Decimal("0.01"), ROUND_HALF_UP)
+    return float(up), float(down)
+
+
 def execute_signals(mode: str, entries: list[dict],
                     price_map: dict | None = None) -> list[dict]:
     """按信号执行模拟买卖（每笔 buy_qty/sell_qty，默认 500 股）。
 
     entries 需含 strategy/code/stock/action/price/time/date。
     同一 mode+策略+股票+方向+交易日期 只执行一次。
+    实时账本遇涨停买单、跌停卖单会跳过（结果含 skip 原因），
+    其余成交价钳制在涨跌停价内。
     """
     if not entries:
         return []
@@ -439,9 +463,29 @@ def execute_signals(mode: str, entries: list[dict],
             if raw_price <= 0:
                 results.append({"skip": "无有效价格", "strategy": strategy, "code": code})
                 continue
+            # 实时账本：已封涨停无法买入、已封跌停无法卖出，直接跳过；
+            # 其余情况成交价钳制在涨跌停价内，避免滑点越过板价。
+            limit_up = limit_down = 0.0
+            prev_close = float(entry.get("prev_close") or 0)
+            if mode == MODE_LIVE and prev_close > 0:
+                limit_up, limit_down = _limit_prices(code, stock, prev_close)
+                if action == "买" and raw_price >= limit_up - 1e-6:
+                    results.append({"skip": "涨停无法买入", "strategy": strategy,
+                                    "code": code})
+                    continue
+                if action == "卖" and raw_price <= limit_down + 1e-6:
+                    results.append({"skip": "跌停无法卖出", "strategy": strategy,
+                                    "code": code})
+                    continue
             slip = float(settings["slippage"])
-            price = round(raw_price * (1 + slip) if action == "买"
-                          else raw_price * (1 - slip), 3)
+            if action == "买":
+                price = round(raw_price * (1 + slip), 3)
+                if limit_up > 0:
+                    price = min(price, limit_up)
+            else:
+                price = round(raw_price * (1 - slip), 3)
+                if limit_down > 0:
+                    price = max(price, limit_down)
             cash = float(account["cash"])
             pos = conn.execute(
                 "SELECT * FROM positions WHERE mode=? AND strategy=? AND code=?",
