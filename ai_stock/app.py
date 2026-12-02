@@ -240,11 +240,12 @@ def save_watchlist(codes: list[str]) -> None:
         st.warning(f"自选列表保存失败：{exc}")
 
 
-def add_log(message: str, level: str = "info", color: str | None = None) -> None:
-    """记录系统日志。量化算法产生信号后可直接调用此函数写入提示，color 指定标识色。"""
+def add_log(message: str, level: str = "info", color: str | None = None,
+            when: str | None = None) -> None:
+    """记录系统日志。量化信号可直接调用；when 指定时间戳（默认当前时钟）。"""
     logs = st.session_state.setdefault("system_logs", [])
     entry = {
-        "time": dt.datetime.now().strftime("%H:%M:%S"),
+        "time": when or dt.datetime.now().strftime("%H:%M:%S"),
         "level": level,
         "message": message,
     }
@@ -252,6 +253,50 @@ def add_log(message: str, level: str = "info", color: str | None = None) -> None
         entry["color"] = color
     logs.append(entry)
     del logs[:-LOG_MAX_ENTRIES]
+
+
+def _backfill_today_trade_logs() -> None:
+    """把当天已落盘的交易记录回填进系统日志，沿用原始交易时间。
+
+    合并盘点归档与实时库（实时优先、同键去重），仅取当天记录，使系统日志
+    与「交易数据」一致；并记录去重键，避免实时重识别时重复打印。
+    """
+    today = dt.date.today().strftime("%Y-%m-%d")
+    try:
+        inventory = db_log.read_trades(db_log.INVENTORY_DB)
+    except Exception:
+        inventory = []
+    try:
+        realtime = db_log.read_trades(db_log.MAIN_DB)
+    except Exception:
+        realtime = []
+    merged: dict[tuple, dict] = {}
+    for row in inventory:
+        if str(row.get("date")) == today:
+            key = (row["strategy"], row["stock"], row["action"], row["date"])
+            merged[key] = row
+    for row in realtime:  # 实时优先覆盖盘点
+        if str(row.get("date")) == today:
+            key = (row["strategy"], row["stock"], row["action"], row["date"])
+            merged[key] = row
+    logged_keys: set = set()
+    for row in sorted(merged.values(), key=lambda r: (str(r["date"]), str(r["time"]))):
+        price = to_float(row.get("price"))
+        price_txt = f"{price:.2f}" if price is not None else "--"
+        source = row.get("source", SOURCE_LIVE)
+        add_log(
+            strategies.format_signal_log(
+                row["strategy"], row["stock"], row["action"], price_txt,
+                int(row.get("quantity") or 0), row["time"], row["date"], source,
+            ),
+            level="trade",
+            color=strategies.STRATEGY_COLORS.get(row["strategy"]),
+            when=str(row["time"]),
+        )
+        logged_keys.add(
+            (row["strategy"], row["stock"], row["action"], str(row["date"]), source)
+        )
+    st.session_state["logged_trade_keys"] = logged_keys
 
 
 def add_to_watchlist(code: str) -> None:
@@ -1124,12 +1169,18 @@ def run_enabled_strategies(snapshot: dict) -> None:
             if signal_key in seen:
                 continue
             seen.add(signal_key)
-            price = to_float(daily["收盘"].iloc[-1])
-            price_txt = f"{price:.2f}" if price is not None else "--"
             now_dt = dt.datetime.now()
             now = now_dt.strftime("%H:%M:%S")
             trade_date = now_dt.strftime("%Y-%m-%d")
             stock_name = names.get(code, code)
+            # 当天已记录（启动回填或本会话已打印）则跳过，避免重复日志/入库
+            logged_keys = st.session_state.setdefault("logged_trade_keys", set())
+            trade_key = (strategy, stock_name, action, trade_date, SOURCE_LIVE)
+            if trade_key in logged_keys:
+                continue
+            logged_keys.add(trade_key)
+            price = to_float(daily["收盘"].iloc[-1])
+            price_txt = f"{price:.2f}" if price is not None else "--"
             add_log(
                 strategies.format_signal_log(
                     strategy, stock_name, action, price_txt,
@@ -2482,13 +2533,6 @@ def _render_header() -> int:
 def _bootstrap_state() -> None:
     if "watchlist" not in st.session_state:
         st.session_state.watchlist = load_watchlist()
-    if "system_logs" not in st.session_state:
-        st.session_state.system_logs = []
-        add_log("行情服务已连接，自选看板就绪", "info")
-        add_log(
-            f"策略引擎初始化完成，已注册 {len(STRATEGY_RUNNERS)} 个量化策略",
-            "debug",
-        )
     if not st.session_state.get("store_ready"):
         try:
             storage_backup.delete_temp_files()
@@ -2500,6 +2544,16 @@ def _bootstrap_state() -> None:
             st.session_state["store_ready"] = True
         except Exception as exc:
             add_log(f"交易数据文件创建失败：{exc}", "debug")
+
+    if "system_logs" not in st.session_state:
+        st.session_state.system_logs = []
+        # 启动时回填当天交易记录（沿用原始交易时间），与「交易数据」保持一致
+        _backfill_today_trade_logs()
+        add_log("行情服务已连接，自选看板就绪", "info")
+        add_log(
+            f"策略引擎初始化完成，已注册 {len(STRATEGY_RUNNERS)} 个量化策略",
+            "debug",
+        )
 
     if "sim_running" not in st.session_state:
         try:
