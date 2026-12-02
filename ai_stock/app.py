@@ -962,6 +962,17 @@ def collect_index_snapshot() -> dict:
         breadth = _combine_bj(hs_breadth)
         breadth_source = "沪深京·含北交所" if bj_breadth else "沪深A股"
 
+    # 乐咕失效时优先用新浪全市场快照（沪深京全覆盖、含北交所，口径最接近行情软件）；
+    # 同花顺个股接口仅约 3700 家且不含北交所，降为最后兜底。
+    if breadth is None:
+        try:
+            spot_breadth = compute_market_breadth(get_a_spot())
+            if spot_breadth:
+                breadth = spot_breadth
+                breadth_source = "沪深京·新浪"
+        except Exception as exc:
+            errors.append(f"A股涨跌家数获取失败：{exc}")
+
     try:
         fund_flow = get_fund_flow()
         if not fund_flow.empty:
@@ -991,14 +1002,6 @@ def collect_index_snapshot() -> dict:
                     market_amount += market_amount_bj
     except Exception as exc:
         errors.append(f"市场资金流获取失败：{exc}")
-
-    if breadth is None:  # 最后回退新浪全市场口径（已含北交所）
-        breadth_source = "沪深京·新浪"
-        try:
-            a_spot = get_a_spot()
-            breadth = compute_market_breadth(a_spot)
-        except Exception as exc:
-            errors.append(f"A股涨跌家数获取失败：{exc}")
 
     hsgt = None
     try:
