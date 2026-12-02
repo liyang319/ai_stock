@@ -2194,6 +2194,54 @@ def _dialog_reset_all_paper() -> None:
         st.rerun()
 
 
+def _sim_status() -> tuple[str, str]:
+    """按当前是否交易时段返回模拟交易状态文案与颜色。"""
+    if not st.session_state.get("sim_running"):
+        return "已停止", FLAT_COLOR
+    if is_trading_time():
+        return "模拟交易中（实时）", DOWN_COLOR
+    return "已开启 · 当前交易时段外，暂停执行", "#f59e0b"
+
+
+@st.fragment(run_every=30)
+def _render_sim_status() -> None:
+    """定时刷新状态，开市/收盘时自动切换，无需手动刷新页面。"""
+    status, color = _sim_status()
+    st.markdown(
+        f"状态：<span style='color:{color};font-weight:600'>{status}</span>",
+        unsafe_allow_html=True,
+    )
+
+
+@st.fragment(run_every=30)
+def _render_paper_accounts(mode: str, prev_prices: dict | None) -> None:
+    """定时刷新账户区，使开市后自动成交的订单与持仓随之更新。"""
+    accounts = paper_db.list_accounts(mode)
+    if not accounts:
+        st.info("该账本暂无策略账户。开启模拟交易或执行盘点后生成。")
+        return
+    tab_css = ["<style>"]
+    for idx, acc in enumerate(accounts, start=1):
+        tab_bg = strategies.STRATEGY_COLORS.get(acc["strategy"], "#111111")
+        tab_fg = contrast_text_color(tab_bg)
+        tab_css.append(
+            f".st-key-paper_panel [data-testid='stTab']:nth-of-type({idx}) "
+            f"{{background-color:{tab_bg} !important;color:{tab_fg} !important;"
+            "font-weight:600;border-radius:8px 8px 0 0;margin-right:6px;"
+            "padding:6px 12px;display:flex;align-items:center;"
+            "justify-content:center;}}"
+            f".st-key-paper_panel [data-testid='stTab']:nth-of-type({idx}) p "
+            f"{{color:{tab_fg} !important;}}"
+        )
+    tab_css.append("</style>")
+    st.markdown("".join(tab_css), unsafe_allow_html=True)
+    tabs = st.tabs([acc["strategy"] for acc in accounts])
+    tab_prev_map = prev_prices if mode == paper_db.MODE_LIVE and prev_prices else {}
+    for tab, acc in zip(tabs, accounts):
+        with tab:
+            render_paper_account(mode, acc["strategy"], tab_prev_map)
+
+
 @st.fragment
 def render_paper_panel(stock_index: pd.DataFrame) -> None:
     with st.container(border=True, key="paper_panel"):
@@ -2354,22 +2402,11 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
                     )
                 except Exception as exc:
                     st.session_state["paper_msg"] = f"开启失败：{exc}"
-            st.rerun()
+            # 整页重跑以便 page_paper 依据新的 sim_running 重建周期驱动定时器
+            st.rerun(scope="app")
 
-        if running:
-            if is_trading_time():
-                status = "模拟交易中（实时）"
-                color = DOWN_COLOR
-            else:
-                status = "已开启 · 当前交易时段外，暂停执行"
-                color = "#f59e0b"
-        else:
-            status = "已停止"
-            color = FLAT_COLOR
-        status_col.markdown(
-            f"状态：<span style='color:{color};font-weight:600'>{status}</span>",
-            unsafe_allow_html=True,
-        )
+        with status_col:
+            _render_sim_status()
         with reset_col:
             with st.container(horizontal=True, horizontal_alignment="right"):
                 if st.button("复位所有账户", key="paper_reset_all_btn", width=BTN_WIDTH):
@@ -2380,6 +2417,7 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
                     _dialog_reset_all_paper()
         st.caption("开启/停止控制实时账本；回放账本由「盘点数据」自动更新。")
 
+        prev_prices = None
         if mode == paper_db.MODE_LIVE:
             live_prices, prev_prices = _paper_live_price_maps()
             try:
@@ -2395,30 +2433,7 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
             if st.button("重置回放账本", key="reset_replay_btn", width=BTN_WIDTH):
                 _dialog_reset_replay()
 
-        accounts = paper_db.list_accounts(mode)
-        if not accounts:
-            st.info("该账本暂无策略账户。开启模拟交易或执行盘点后生成。")
-        else:
-            tab_css = ["<style>"]
-            for idx, acc in enumerate(accounts, start=1):
-                tab_bg = strategies.STRATEGY_COLORS.get(acc["strategy"], "#111111")
-                tab_fg = contrast_text_color(tab_bg)
-                tab_css.append(
-                    f".st-key-paper_panel [data-testid='stTab']:nth-of-type({idx}) "
-                    f"{{background-color:{tab_bg} !important;color:{tab_fg} !important;"
-                    "font-weight:600;border-radius:8px 8px 0 0;margin-right:6px;"
-                    "padding:6px 12px;display:flex;align-items:center;"
-                    "justify-content:center;}}"
-                    f".st-key-paper_panel [data-testid='stTab']:nth-of-type({idx}) p "
-                    f"{{color:{tab_fg} !important;}}"
-                )
-            tab_css.append("</style>")
-            st.markdown("".join(tab_css), unsafe_allow_html=True)
-            tabs = st.tabs([acc["strategy"] for acc in accounts])
-            tab_prev_map = prev_prices if mode == paper_db.MODE_LIVE else {}
-            for tab, acc in zip(tabs, accounts):
-                with tab:
-                    render_paper_account(mode, acc["strategy"], tab_prev_map)
+        _render_paper_accounts(mode, prev_prices)
 
 
 def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> None:
@@ -2597,8 +2612,12 @@ def page_paper() -> None:
     if not st.session_state.get("panel_params"):
         st.session_state["panel_params"] = ("K线", "日K", "1年")
 
-    if refresh:
-        refresh_frag = st.fragment(refresh_snapshots, run_every=refresh)
+    # 模拟交易开启时必须周期驱动：即便「自动刷新」选关闭，也每 30 秒生成并执行一次
+    # 信号，确保开市后自动进入交易状态，无需手动刷新页面。
+    sim_running = bool(st.session_state.get("sim_running"))
+    refresh_seconds = refresh or (30 if sim_running else 0)
+    if refresh_seconds:
+        refresh_frag = st.fragment(refresh_snapshots, run_every=refresh_seconds)
     else:
         refresh_snapshots()
         refresh_frag = None
