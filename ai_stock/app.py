@@ -845,9 +845,16 @@ def compute_breadth_from_flow(flow: pd.DataFrame):
 
 @st.cache_data(ttl=30, show_spinner=False)
 def get_hs_breadth_legu():
-    """乐咕乐股-沪深 A 股涨跌家数（软件常用口径），停牌计入平盘。"""
-    df = ak.stock_market_activity_legu()
-    data = {str(row["item"]).strip(): to_float(row["value"]) for _, row in df.iterrows()}
+    """乐咕乐股-沪深 A 股涨跌家数（软件常用口径），停牌计入平盘。
+
+    该接口依赖网页表格抓取，站点变化/反爬时易失效（如 No tables found），
+    失败时静默返回 None，由同花顺资金流、新浪快照口径兜底，不向用户报错。
+    """
+    try:
+        df = ak.stock_market_activity_legu()
+        data = {str(row["item"]).strip(): to_float(row["value"]) for _, row in df.iterrows()}
+    except Exception:
+        return None
     up = int(data.get("上涨") or 0)
     down = int(data.get("下跌") or 0)
     flat = int(data.get("平盘") or 0)
