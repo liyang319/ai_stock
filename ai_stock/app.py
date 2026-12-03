@@ -763,7 +763,8 @@ def ma_legend_html(unit: str) -> str:
 
 def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
                       chart_df: pd.DataFrame, chart_type: str,
-                      period_label: str, range_label: str) -> None:
+                      period_label: str, range_label: str,
+                      prev5_avg_volume: float | None = None) -> None:
     row = spot[spot["代码"] == code] if not spot.empty else spot.iloc[0:0]
     name = str(row.iloc[0]["名称"]) if not row.empty else ""
     price = to_float(row.iloc[0].get("最新价")) if not row.empty else None
@@ -776,6 +777,8 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
     inflow = to_float(flow_row.iloc[0].get("流入资金")) if not flow_row.empty else None
     outflow = to_float(flow_row.iloc[0].get("流出资金")) if not flow_row.empty else None
     net = to_float(flow_row.iloc[0].get("净额")) if not flow_row.empty else None
+    today_volume = to_float(row.iloc[0].get("成交量")) if not row.empty else None
+    vr = _volume_ratio(today_volume, prev5_avg_volume, _trading_minutes_elapsed())
 
     with col:
         with st.container(border=True):
@@ -784,6 +787,11 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
             pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
             turnover_txt = f"{turnover:.2f}%" if turnover is not None else "--"
             net_color = color_of(net)
+            vr_txt = f"{vr:.2f}" if vr is not None else "--"
+            vr_color = (
+                UP_COLOR if (vr is not None and vr > 1)
+                else DOWN_COLOR if (vr is not None and vr < 1) else FLAT_COLOR
+            )
             st.markdown(
                 f"<div style='display:flex;justify-content:space-between;align-items:baseline'>"
                 f"<span style='font-weight:600'>{name or '未知股票'}</span>"
@@ -792,6 +800,8 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
                 f"{price_txt}　{pct_txt}</div>"
                 f"<div style='font-size:0.75rem;color:#666;margin-top:2px'>"
                 f"换手率 <span style='color:#333'>{turnover_txt}</span>"
+                f"<span style='margin:0 8px;color:#ddd'>|</span>"
+                f"量比 <span style='color:{vr_color};font-weight:600'>{vr_txt}</span>"
                 f"<span style='margin:0 8px;color:#ddd'>|</span>"
                 f"净流入 <span style='color:{net_color};font-weight:600'>"
                 f"{fmt_amount(net, signed=True)}</span></div>"
@@ -1118,12 +1128,59 @@ def collect_index_snapshot() -> dict:
     }
 
 
+def _prev5_avg_volume(code: str) -> float | None:
+    """最近 5 个交易日（不含今日）的平均成交量，用于量比计算。"""
+    today = dt.date.today()
+    start = (today - dt.timedelta(days=20)).strftime("%Y%m%d")
+    end = today.strftime("%Y%m%d")
+    df = get_kline(code, "daily", start, end)
+    if df is None or df.empty or "成交量" not in df.columns:
+        return None
+    dates = pd.to_datetime(df["日期"]).dt.date
+    vols = pd.to_numeric(df["成交量"], errors="coerce")
+    hist = vols[(dates < today) & vols.notna()]
+    if hist.empty:
+        return None
+    return float(hist.tail(5).mean())
+
+
+def _trading_minutes_elapsed(now: dt.datetime | None = None) -> int:
+    """今日已交易分钟数（9:30-11:30、13:00-15:00，共 240 分钟）。"""
+    now = now or dt.datetime.now()
+    if now.weekday() >= 5:
+        return 240
+    t = now.time()
+    if t < dt.time(9, 30):
+        return 0
+    if t <= dt.time(11, 30):
+        start = now.replace(hour=9, minute=30, second=0, microsecond=0)
+        return int((now - start).total_seconds() // 60) + 1
+    if t < dt.time(13, 0):
+        return 120
+    if t <= dt.time(15, 0):
+        start = now.replace(hour=13, minute=0, second=0, microsecond=0)
+        return 120 + int((now - start).total_seconds() // 60) + 1
+    return 240
+
+
+def _volume_ratio(today_volume, prev5_avg, minutes_elapsed) -> float | None:
+    """量比 = 今日每分钟均量 / 前 5 日每分钟均量（按 240 分钟/日折算）。"""
+    if not today_volume or today_volume <= 0:
+        return None
+    if not prev5_avg or prev5_avg <= 0:
+        return None
+    if minutes_elapsed <= 0:
+        return None
+    return (today_volume / minutes_elapsed) / (prev5_avg / 240.0)
+
+
 def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str) -> dict:
     codes = tuple(st.session_state.get("watchlist", []))
     errors = []
     spot = pd.DataFrame()
     flow = pd.DataFrame()
     charts: dict[str, pd.DataFrame] = {}
+    prev5_volume: dict[str, float | None] = {}
     if codes:
         try:
             spot = get_a_spot()
@@ -1142,11 +1199,16 @@ def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str)
             except Exception as exc:
                 charts[code] = pd.DataFrame()
                 errors.append(f"{code} 图表获取失败：{exc}")
+            try:
+                prev5_volume[code] = _prev5_avg_volume(code)
+            except Exception:
+                prev5_volume[code] = None
     return {
         "key": (codes, chart_type, period_label, range_label),
         "spot": spot,
         "flow": flow,
         "charts": charts,
+        "prev5_volume": prev5_volume,
         "updated": dt.datetime.now(),
         "errors": errors,
     }
@@ -2621,6 +2683,7 @@ def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> 
     spot = snapshot.get("spot", pd.DataFrame())
     flow = snapshot.get("flow", pd.DataFrame())
     charts = snapshot.get("charts", {})
+    prev5_map = snapshot.get("prev5_volume", {})
     updated = snapshot.get("updated")
     stamp = f"{updated:%H:%M:%S}" if updated else "--"
 
@@ -2640,6 +2703,7 @@ def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> 
                         col, code, spot, flow,
                         charts.get(code, pd.DataFrame()),
                         chart_type, period_label, range_label,
+                        prev5_map.get(code),
                     )
             st.caption(f"自选图表更新于 {stamp}")
 
