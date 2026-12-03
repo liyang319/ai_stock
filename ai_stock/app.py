@@ -1087,6 +1087,18 @@ def collect_index_snapshot() -> dict:
 
     main_flow = collect_main_fund_tiers()
 
+    # 全市场总成交额较前日增减量：记录今日总量，取上一记录日对比
+    market_amount_delta = None
+    if market_amount and market_amount > 0:
+        today = dt.date.today().strftime("%Y-%m-%d")
+        try:
+            db_log.save_market_turnover(today, market_amount)
+            prev_amount = db_log.get_prev_market_turnover(today)
+            if prev_amount and prev_amount > 0:
+                market_amount_delta = float(market_amount) - prev_amount
+        except Exception as exc:
+            errors.append(f"成交额历史记录失败：{exc}")
+
     return {
         "index_spot": index_spot,
         "global_spot": global_spot,
@@ -1094,6 +1106,7 @@ def collect_index_snapshot() -> dict:
         "breadth": breadth,
         "breadth_source": breadth_source,
         "market_amount": market_amount,
+        "market_amount_delta": market_amount_delta,
         "market_amount_sh": market_amount_sh,
         "market_amount_sz": market_amount_sz,
         "market_amount_bj": market_amount_bj,
@@ -1548,8 +1561,8 @@ def refresh_snapshots() -> None:
 
 
 def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
-                          market_amount_sz, market_amount_bj, flow_agg,
-                          breadth_source: str, hsgt, main_flow) -> None:
+                          market_amount_sz, market_amount_bj, market_amount_delta,
+                          flow_agg, breadth_source: str, hsgt, main_flow) -> None:
     up, down, flat = breadth["up"], breadth["down"], breadth["flat"]
     total = breadth["total"] or 1
     up_w = up / total * 100
@@ -1632,6 +1645,16 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
         "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>合计 "
         f"<span style='color:#333;font-weight:600'>{amount_txt}</span></span>"
     )
+    if market_amount_delta is not None:
+        delta_color = (
+            UP_COLOR if market_amount_delta > 0
+            else DOWN_COLOR if market_amount_delta < 0 else FLAT_COLOR
+        )
+        amount_parts.append(
+            "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>较前日 "
+            f"<span style='color:{delta_color};font-weight:600'>"
+            f"{fmt_amount(market_amount_delta, signed=True)}</span></span>"
+        )
     amount_html = (
         "<div style='display:flex;align-items:center;gap:18px;flex-wrap:wrap'>"
         "<span style='color:#555;font-size:0.92rem;white-space:nowrap'>市场成交额</span>"
@@ -1697,6 +1720,7 @@ def render_index_panel() -> None:
             snapshot.get("market_amount_sh"),
             snapshot.get("market_amount_sz"),
             snapshot.get("market_amount_bj"),
+            snapshot.get("market_amount_delta"),
             snapshot.get("flow_agg"),
             snapshot.get("breadth_source", "沪深京·含北交所"),
             snapshot.get("hsgt"),

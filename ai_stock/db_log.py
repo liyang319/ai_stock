@@ -39,6 +39,14 @@ CREATE TABLE IF NOT EXISTS trades (
 
 _MERGE_SCHEMA = _SCHEMA.replace("trades", "merge")
 
+# 每日全市场总成交额历史（用于计算「较前日」增减量）
+_TURNOVER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS market_turnover (
+    trade_date TEXT PRIMARY KEY,
+    total_amount REAL NOT NULL
+)
+"""
+
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_trades_date_time ON trades(trade_date, trade_time)",
     "CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy)",
@@ -49,6 +57,7 @@ def _open(path: Path):
     conn = sqlite3.connect(path)
     conn.execute("PRAGMA busy_timeout=3000")
     conn.execute(_SCHEMA)
+    conn.execute(_TURNOVER_SCHEMA)
     cols = [row[1] for row in conn.execute("PRAGMA table_info(trades)")]
     if "source" not in cols:
         conn.execute("ALTER TABLE trades ADD COLUMN source TEXT DEFAULT '实时'")
@@ -56,6 +65,30 @@ def _open(path: Path):
     for stmt in _INDEXES:
         conn.execute(stmt)
     return conn
+
+
+def save_market_turnover(trade_date: str, total_amount: float) -> None:
+    """记录某交易日全市场总成交额（同日多次调用取最新值）。"""
+    if not trade_date or not total_amount or total_amount <= 0:
+        return
+    with _LOCK, closing(_open(MAIN_DB)) as conn:
+        conn.execute(
+            "INSERT INTO market_turnover (trade_date, total_amount) VALUES (?, ?) "
+            "ON CONFLICT(trade_date) DO UPDATE SET total_amount=excluded.total_amount",
+            (str(trade_date), float(total_amount)),
+        )
+        conn.commit()
+
+
+def get_prev_market_turnover(trade_date: str) -> float | None:
+    """取早于指定日期、最近一个记录日的总成交额；无则返回 None。"""
+    with closing(_open(MAIN_DB)) as conn:
+        row = conn.execute(
+            "SELECT total_amount FROM market_turnover WHERE trade_date < ? "
+            "ORDER BY trade_date DESC LIMIT 1",
+            (str(trade_date),),
+        ).fetchone()
+    return float(row[0]) if row else None
 
 
 def ensure_database(path: Path | None = None) -> None:
