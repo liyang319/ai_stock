@@ -279,6 +279,26 @@ def _backfill_today_trade_logs() -> None:
         if str(row.get("date")) == today:
             key = (row["strategy"], row["stock"], row["action"], row["date"])
             merged[key] = row
+    # 模拟盘真实成交覆盖信号：成交价/数量/时间以实时账本订单为准
+    try:
+        live_accounts = paper_db.list_accounts(paper_db.MODE_LIVE)
+    except Exception:
+        live_accounts = []
+    for acc in live_accounts:
+        try:
+            orders = paper_db.get_orders(paper_db.MODE_LIVE, acc["strategy"], 10000)
+        except Exception:
+            continue
+        for o in orders:
+            if str(o.get("trade_date")) != today:
+                continue
+            stock = o.get("stock") or o.get("code")
+            merged[(o["strategy"], stock, o["action"], o["trade_date"])] = {
+                "strategy": o["strategy"], "stock": stock, "action": o["action"],
+                "price": o["price"], "quantity": o["quantity"],
+                "time": o.get("signal_time") or "", "date": o["trade_date"],
+                "source": SOURCE_LIVE,
+            }
     logged_keys: set = set()
     for row in sorted(merged.values(), key=lambda r: (str(r["date"]), str(r["time"]))):
         price = to_float(row.get("price"))
@@ -1131,6 +1151,95 @@ def ensure_watch_snapshot(chart_type: str, period_label: str, range_label: str) 
         )
 
 
+def _log_signal_entries(entries: list[dict]) -> None:
+    """按「信号」口径打印日志：策略信号价 + 信号数量（未开启模拟交易时使用）。"""
+    for e in entries:
+        price = to_float(e.get("price"))
+        price_txt = f"{price:.2f}" if price is not None else "--"
+        add_log(
+            strategies.format_signal_log(
+                e["strategy"], e["stock"], e["action"], price_txt,
+                int(e.get("quantity") or 0), e["time"], e["date"],
+                e.get("source", SOURCE_LIVE),
+            ),
+            level="trade",
+            color=strategies.STRATEGY_COLORS.get(e["strategy"]),
+        )
+
+
+def _log_paper_results(entries: list[dict], results: list[dict]) -> None:
+    """按「真实成交」口径打印日志：已成交用实际价/量，被跳过的标注原因。"""
+    result_map = {(r.get("strategy"), r.get("code")): r for r in results}
+    for e in entries:
+        color = strategies.STRATEGY_COLORS.get(e["strategy"])
+        result = result_map.get((e["strategy"], e["code"]))
+        if result and "price" in result:
+            add_log(
+                strategies.format_signal_log(
+                    e["strategy"], e["stock"], e["action"],
+                    f"{float(result['price']):.2f}", int(result["quantity"]),
+                    e["time"], e["date"], e.get("source", SOURCE_LIVE),
+                ),
+                level="trade", color=color,
+            )
+        elif result and result.get("skip"):
+            price = to_float(e.get("price"))
+            price_txt = f"{price:.2f}" if price is not None else "--"
+            add_log(
+                strategies.format_signal_log(
+                    e["strategy"], e["stock"], e["action"], price_txt,
+                    int(e.get("quantity") or 0), e["time"], e["date"],
+                    e.get("source", SOURCE_LIVE),
+                ) + f"（未成交：{result['skip']}）",
+                level="trade", color=color,
+            )
+        else:
+            price = to_float(e.get("price"))
+            price_txt = f"{price:.2f}" if price is not None else "--"
+            add_log(
+                strategies.format_signal_log(
+                    e["strategy"], e["stock"], e["action"], price_txt,
+                    int(e.get("quantity") or 0), e["time"], e["date"],
+                    e.get("source", SOURCE_LIVE),
+                ),
+                level="trade", color=color,
+            )
+
+
+def _persist_trade_logs(entries: list[dict]) -> None:
+    """把交易记录写入 Excel/SQLite「交易数据」（同键去重）。"""
+    if not entries:
+        return
+    try:
+        excel_log.append_trade_logs(entries, dedupe=True)
+    except Exception as exc:
+        add_log(f"Excel 交易日志写入失败：{exc}", "debug")
+    try:
+        db_log.append_trade_logs(entries, dedupe=True)
+    except Exception as exc:
+        add_log(f"SQLite 交易日志写入失败：{exc}", "debug")
+
+
+def _fills_from_results(entries: list[dict], results: list[dict]) -> list[dict]:
+    """从执行结果提取「真实成交」，用实际价格与数量替换信号值。"""
+    result_map = {(r.get("strategy"), r.get("code")): r for r in results}
+    fills = []
+    for e in entries:
+        result = result_map.get((e["strategy"], e["code"]))
+        if result and "price" in result:
+            fills.append({
+                "strategy": e["strategy"],
+                "stock": e["stock"],
+                "action": e["action"],
+                "price": float(result["price"]),
+                "quantity": int(result["quantity"]),
+                "time": e["time"],
+                "date": e["date"],
+                "source": e.get("source", SOURCE_LIVE),
+            })
+    return fills
+
+
 def run_enabled_strategies(snapshot: dict) -> None:
     """对已勾选的策略实时计算自选股信号，命中后写入系统日志（带策略专属颜色）。
 
@@ -1155,7 +1264,6 @@ def run_enabled_strategies(snapshot: dict) -> None:
     for strategy, signal_fn in STRATEGY_RUNNERS.items():
         if strategy not in enabled:
             continue
-        color = strategies.STRATEGY_COLORS.get(strategy)
         for code in codes:
             try:
                 daily = load_kline(code, "日K", "6个月")
@@ -1180,15 +1288,6 @@ def run_enabled_strategies(snapshot: dict) -> None:
                 continue
             logged_keys.add(trade_key)
             price = to_float(daily["收盘"].iloc[-1])
-            price_txt = f"{price:.2f}" if price is not None else "--"
-            add_log(
-                strategies.format_signal_log(
-                    strategy, stock_name, action, price_txt,
-                    SIGNAL_QUANTITY, now, trade_date, SOURCE_LIVE,
-                ),
-                level="trade",
-                color=color,
-            )
             if price is not None:
                 prev_close_value = None
                 if not spot.empty and "昨收" in spot.columns:
@@ -1209,14 +1308,6 @@ def run_enabled_strategies(snapshot: dict) -> None:
                 })
 
     if trade_entries:
-        try:
-            excel_log.append_trade_logs(trade_entries, dedupe=True)
-        except Exception as exc:
-            add_log(f"Excel 交易日志写入失败：{exc}", "debug")
-        try:
-            db_log.append_trade_logs(trade_entries, dedupe=True)
-        except Exception as exc:
-            add_log(f"SQLite 交易日志写入失败：{exc}", "debug")
         if st.session_state.get("sim_running"):
             price_map = {}
             if not spot.empty and "最新价" in spot.columns:
@@ -1227,11 +1318,24 @@ def run_enabled_strategies(snapshot: dict) -> None:
                     if pd.notna(price) and price > 0:
                         price_map[str(code_key)] = float(price)
             try:
-                paper_db.execute_signals(
+                results = paper_db.execute_signals(
                     paper_db.MODE_LIVE, trade_entries, price_map
                 )
             except Exception as exc:
                 add_log(f"实时模拟交易失败：{exc}", "debug")
+                results = None
+            if results is None:
+                # 执行失败：退回信号口径（信号值入库 + 信号日志）
+                _persist_trade_logs(trade_entries)
+                _log_signal_entries(trade_entries)
+            else:
+                # 交易数据只落真实成交（实际价/量），系统日志同步打印成交或跳过原因
+                _persist_trade_logs(_fills_from_results(trade_entries, results))
+                _log_paper_results(trade_entries, results)
+        else:
+            # 未开启模拟交易：交易数据与日志均为信号口径
+            _persist_trade_logs(trade_entries)
+            _log_signal_entries(trade_entries)
 
 
 def load_kline_before(code: str, trade_day: dt.date) -> pd.DataFrame:
