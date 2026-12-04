@@ -90,6 +90,9 @@ GLOBAL_INDEXES = [
     ("us", ".DJI", "DJI", "道琼斯"),
     ("us", ".IXIC", "IXIC", "纳斯达克"),
     ("us", ".INX", "SPX", "标普500"),
+    ("us", ".NDX", "NDX", "纳斯达克100"),
+    ("us", ".NDXT", "NDXT", "纳斯达克100科技"),
+    ("us", ".SOX", "SOX", "费城半导体"),
     ("sina", "日经225指数", "N225", "日经225"),
     ("sina", "首尔综合指数", "KOSPI", "韩国综合"),
     ("sina", "中国台湾加权指数", "TWII", "台湾加权"),
@@ -726,30 +729,33 @@ def show_enlarged(code: str, name: str, chart_type: str,
 
 # ---------------------------------------------------------------- 页面
 
-def render_index_cards(spot: pd.DataFrame, indexes) -> None:
-    cols = st.columns(len(indexes))
-    for col, (code, label) in zip(cols, indexes):
-        row = spot[spot["代码"] == code]
-        with col:
-            if row.empty:
-                col.markdown(f"**{label}**\n\n暂无数据")
-                continue
-            r = row.iloc[0]
-            price = to_float(r.get("最新价"))
-            chg = to_float(r.get("涨跌额"))
-            pct = to_float(r.get("涨跌幅"))
-            color = color_of(chg)
-            price_txt = f"{price:,.2f}" if price is not None else "--"
-            chg_txt = f"{chg:+.2f}" if chg is not None else "--"
-            pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
-            col.markdown(
-                f"""<div style="border:1px solid #e6e6e6;border-radius:12px;padding:12px 14px;background:#fff">
+def render_index_cards(spot: pd.DataFrame, indexes, per_row: int = 5) -> None:
+    items = list(indexes)
+    for start in range(0, len(items), per_row):
+        chunk = items[start:start + per_row]
+        cols = st.columns(len(chunk))
+        for col, (code, label) in zip(cols, chunk):
+            row = spot[spot["代码"] == code]
+            with col:
+                if row.empty:
+                    col.markdown(f"**{label}**\n\n暂无数据")
+                    continue
+                r = row.iloc[0]
+                price = to_float(r.get("最新价"))
+                chg = to_float(r.get("涨跌额"))
+                pct = to_float(r.get("涨跌幅"))
+                color = color_of(chg)
+                price_txt = f"{price:,.2f}" if price is not None else "--"
+                chg_txt = f"{chg:+.2f}" if chg is not None else "--"
+                pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
+                col.markdown(
+                    f"""<div style="border:1px solid #e6e6e6;border-radius:12px;padding:12px 14px;background:#fff">
 <div style="color:#555;font-size:0.92rem">{label} <span style="color:#999">{code}</span></div>
 <div style="color:{color};font-size:1.55rem;font-weight:700;line-height:1.4">{price_txt}</div>
 <div style="color:{color};font-size:0.92rem">{chg_txt}　{pct_txt}</div>
 </div>""",
-                unsafe_allow_html=True,
-            )
+                    unsafe_allow_html=True,
+                )
 
 
 def ma_legend_html(unit: str) -> str:
