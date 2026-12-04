@@ -339,13 +339,20 @@ def get_orders(mode: str, strategy: str, limit: int = 200) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def count_orders(mode: str, strategy: str) -> int:
-    """某策略账户的成交笔数。"""
+def count_orders(mode: str, strategy: str, trade_date: str | None = None) -> int:
+    """某策略账户的成交笔数；指定 trade_date 时只统计该交易日。"""
     with closing(_open()) as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) AS n FROM orders WHERE mode=? AND strategy=?",
-            (mode, strategy),
-        ).fetchone()
+        if trade_date:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM orders "
+                "WHERE mode=? AND strategy=? AND trade_date=?",
+                (mode, strategy, str(trade_date)),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM orders WHERE mode=? AND strategy=?",
+                (mode, strategy),
+            ).fetchone()
     return int(row["n"]) if row else 0
 
 
