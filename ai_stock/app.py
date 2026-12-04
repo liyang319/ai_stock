@@ -2175,7 +2175,7 @@ def render_trade_data_panel() -> None:
         )
 
 
-def _paper_table(headers: list[str], rows: list[str]) -> None:
+def _paper_table(headers: list[str], rows: list[str], scroll: bool = True) -> None:
     if not rows:
         st.caption("暂无数据")
         return
@@ -2183,8 +2183,9 @@ def _paper_table(headers: list[str], rows: list[str]) -> None:
           "font-weight:600;text-align:center;border-bottom:1px solid #e6e6e6;"
           "white-space:nowrap")
     header_html = "".join(f"<th style='{th}'>{h}</th>" for h in headers)
+    container_style = "max-height:320px;overflow:auto;" if scroll else ""
     st.markdown(
-        "<div style='max-height:320px;overflow:auto;border:1px solid #eee;"
+        f"<div style='{container_style}border:1px solid #eee;"
         "border-radius:8px;margin-top:4px'>"
         "<table style='width:100%;border-collapse:collapse;font-size:0.82rem'>"
         f"<thead><tr>{header_html}</tr></thead><tbody>{''.join(rows)}</tbody></table></div>",
@@ -2249,6 +2250,7 @@ def _paper_holdings_table(positions: list[dict],
         ["代码", "股票", "持仓数量", "可用数量", "成本价", "最新价",
          "今日盈亏", "市值", "浮动盈亏"],
         rows,
+        scroll=False,
     )
 
 
@@ -2531,8 +2533,7 @@ def _render_strategy_ranking() -> None:
                 f"<td style='{td}'>{count}</td></tr>"
             )
         st.markdown(
-            "<div style='max-height:320px;overflow:auto;border:1px solid #eee;"
-            "border-radius:8px'>"
+            "<div style='border:1px solid #eee;border-radius:8px'>"
             "<table style='width:100%;border-collapse:collapse;font-size:0.82rem'>"
             f"<thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>",
             unsafe_allow_html=True,
