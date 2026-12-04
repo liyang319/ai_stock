@@ -2483,6 +2483,62 @@ def _render_paper_accounts(mode: str, prev_prices: dict | None) -> None:
             render_paper_account(mode, acc["strategy"], tab_prev_map)
 
 
+@st.fragment(run_every=30)
+def _render_strategy_ranking() -> None:
+    """量化策略实时排行榜：按实时账本各策略总资产排名。"""
+    with st.container(border=True, key="strategy_ranking"):
+        st.markdown("**量化策略实时排行榜**")
+        st.caption("实时账本 · 按总资产排名")
+        try:
+            live_prices, prev_prices = _paper_live_price_maps()
+            paper_db.mark_prices(
+                paper_db.MODE_LIVE, live_prices,
+                dt.date.today().strftime("%Y-%m-%d"), prev_prices,
+            )
+        except Exception:
+            pass
+        rows = []
+        for acc in paper_db.list_accounts(paper_db.MODE_LIVE):
+            strategy = acc["strategy"]
+            positions = paper_db.get_positions(paper_db.MODE_LIVE, strategy)
+            market_value = sum(
+                int(p["quantity"]) * float(p["last_price"]) for p in positions
+            )
+            total = float(acc["cash"]) + market_value
+            count = paper_db.count_orders(paper_db.MODE_LIVE, strategy)
+            rows.append((strategy, total, count))
+        if not rows:
+            st.caption("开启模拟交易后，将按各策略总资产排名。")
+            return
+        rows.sort(key=lambda r: r[1], reverse=True)
+        th = ("position:sticky;top:0;background:#f7f8fa;padding:6px 8px;"
+              "font-weight:600;text-align:center;border-bottom:1px solid #e6e6e6;"
+              "white-space:nowrap")
+        header = "".join(
+            f"<th style='{th}'>{h}</th>"
+            for h in ("名次", "量化策略名称", "总资产", "交易次数")
+        )
+        body = []
+        for idx, (strategy, total, count) in enumerate(rows, start=1):
+            color = strategies.STRATEGY_COLORS.get(strategy, "#111111")
+            bg = "#ffffff" if idx % 2 == 1 else "#fafbfc"
+            td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
+            rank_color = UP_COLOR if idx == 1 else "#333"
+            body.append(
+                f"<tr><td style='{td};color:{rank_color};font-weight:600'>{idx}</td>"
+                f"<td style='{td};color:{color};font-weight:600'>{html.escape(strategy)}</td>"
+                f"<td style='{td}'>{total:,.2f}</td>"
+                f"<td style='{td}'>{count}</td></tr>"
+            )
+        st.markdown(
+            "<div style='max-height:320px;overflow:auto;border:1px solid #eee;"
+            "border-radius:8px'>"
+            "<table style='width:100%;border-collapse:collapse;font-size:0.82rem'>"
+            f"<thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>",
+            unsafe_allow_html=True,
+        )
+
+
 @st.fragment
 def render_paper_panel(stock_index: pd.DataFrame) -> None:
     with st.container(border=True, key="paper_panel"):
@@ -2657,6 +2713,8 @@ def render_paper_panel(stock_index: pd.DataFrame) -> None:
                         pass
                     _dialog_reset_all_paper()
         st.caption("开启/停止控制实时账本；回放账本由「盘点数据」自动更新。")
+
+        _render_strategy_ranking()
 
         prev_prices = None
         if mode == paper_db.MODE_LIVE:

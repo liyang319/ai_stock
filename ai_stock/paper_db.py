@@ -339,6 +339,16 @@ def get_orders(mode: str, strategy: str, limit: int = 200) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def count_orders(mode: str, strategy: str) -> int:
+    """某策略账户的成交笔数。"""
+    with closing(_open()) as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM orders WHERE mode=? AND strategy=?",
+            (mode, strategy),
+        ).fetchone()
+    return int(row["n"]) if row else 0
+
+
 def _snapshot_equity(conn, mode: str, strategy: str, trade_date: str,
                      cash: float, market_value: float) -> None:
     total = cash + market_value
