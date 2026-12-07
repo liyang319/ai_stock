@@ -98,6 +98,13 @@ GLOBAL_INDEXES = [
     ("sina", "中国台湾加权指数", "TWII", "台湾加权"),
 ]
 
+# 港股主要指数（新浪代码 -> 显示名称）
+HK_INDEXES = [
+    ("HSI", "恒生指数"),
+    ("HSTECH", "恒生科技"),
+    ("HSCEI", "恒生国企"),
+]
+
 PERIODS = {"日K": "daily", "周K": "weekly", "月K": "monthly"}
 RANGES = {"3个月": 90, "6个月": 180, "1年": 365, "3年": 1095, "全部": None}
 REFRESH_OPTIONS = {"关闭": 0, "15秒": 15, "30秒": 30, "60秒": 60}
@@ -471,6 +478,34 @@ def get_commodity_spot() -> pd.DataFrame:
             "涨跌幅": to_float(r.get("涨跌幅")),
         })
     return pd.DataFrame(rows)
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def get_hk_index_spot() -> pd.DataFrame:
+    """港股主要指数实时行情（新浪）：恒生指数/恒生科技/恒生国企。"""
+    df = ak.stock_hk_index_spot_sina().copy()
+    for col in ("最新价", "涨跌额", "涨跌幅"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+    order = {code: i for i, (code, _) in enumerate(HK_INDEXES)}
+    names = dict(HK_INDEXES)
+    df["代码"] = df["代码"].astype(str)
+    df = df[df["代码"].isin(order)].copy()
+    df["名称"] = df["代码"].map(names)
+    df["_order"] = df["代码"].map(order)
+    df = df.sort_values("_order").drop(columns="_order")
+    return df[["代码", "名称", "最新价", "涨跌额", "涨跌幅"]]
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def get_sector_rank() -> pd.DataFrame:
+    """同花顺行业板块涨跌与资金净流入（净流入单位：亿元）。"""
+    df = ak.stock_board_industry_summary_ths().copy()
+    df["板块"] = df["板块"].astype(str)
+    df["涨跌幅"] = pd.to_numeric(df["涨跌幅"], errors="coerce")
+    df["净流入"] = pd.to_numeric(df["净流入"], errors="coerce")
+    df = df.dropna(subset=["涨跌幅"])
+    return df[["板块", "涨跌幅", "净流入"]]
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -991,6 +1026,16 @@ def collect_index_snapshot() -> dict:
     except Exception as exc:
         commodity_spot = pd.DataFrame()
         errors.append(f"主要物资行情获取失败：{exc}")
+    try:
+        hk_index_spot = get_hk_index_spot()
+    except Exception as exc:
+        hk_index_spot = pd.DataFrame()
+        errors.append(f"港股指数获取失败：{exc}")
+    try:
+        sector_rank = get_sector_rank()
+    except Exception as exc:
+        sector_rank = pd.DataFrame()
+        errors.append(f"板块排行获取失败：{exc}")
 
     # 两市成交额优先取指数口径（上证指数 + 深证综指），与交易软件一致
     market_amount = None
@@ -1119,6 +1164,8 @@ def collect_index_snapshot() -> dict:
         "index_spot": index_spot,
         "global_spot": global_spot,
         "commodity_spot": commodity_spot,
+        "hk_index_spot": hk_index_spot,
+        "sector_rank": sector_rank,
         "breadth": breadth,
         "breadth_source": breadth_source,
         "market_amount": market_amount,
@@ -1752,6 +1799,46 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
     )
 
 
+def _sector_table_html(df: pd.DataFrame) -> str:
+    th = ("background:#f7f8fa;padding:6px 8px;font-weight:600;text-align:center;"
+          "border-bottom:1px solid #e6e6e6;white-space:nowrap")
+    header = (
+        f"<th style='{th};text-align:left'>板块</th>"
+        f"<th style='{th}'>涨跌幅</th>"
+        f"<th style='{th}'>净流入</th>"
+    )
+    body = []
+    for idx, (_, r) in enumerate(df.iterrows()):
+        pct = float(r["涨跌幅"]) if pd.notna(r.get("涨跌幅")) else None
+        net = float(r["净流入"]) if pd.notna(r.get("净流入")) else None
+        bg = "#ffffff" if idx % 2 == 0 else "#fafbfc"
+        td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
+        pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
+        net_txt = f"{net:+.2f}亿" if net is not None else "--"
+        body.append(
+            f"<tr><td style='{td};text-align:left'>{html.escape(str(r['板块']))}</td>"
+            f"<td style='{td};color:{color_of(pct)};font-weight:600'>{pct_txt}</td>"
+            f"<td style='{td};color:{color_of(net)}'>{net_txt}</td></tr>"
+        )
+    return (
+        "<div style='border:1px solid #eee;border-radius:8px;overflow:hidden'>"
+        "<table style='width:100%;border-collapse:collapse;font-size:0.82rem'>"
+        f"<thead><tr>{header}</tr></thead><tbody>{''.join(body)}</tbody></table></div>"
+    )
+
+
+def _render_sector_rank(df: pd.DataFrame) -> None:
+    top = df.sort_values("涨跌幅", ascending=False).head(5)
+    bottom = df.sort_values("涨跌幅", ascending=True).head(5)
+    left, right = st.columns(2)
+    with left:
+        st.caption("涨幅前 5 板块")
+        st.markdown(_sector_table_html(top), unsafe_allow_html=True)
+    with right:
+        st.caption("跌幅前 5 板块")
+        st.markdown(_sector_table_html(bottom), unsafe_allow_html=True)
+
+
 def render_index_panel() -> None:
     snapshot = st.session_state.get("index_snapshot", {})
     updated = snapshot.get("updated")
@@ -1771,6 +1858,11 @@ def render_index_panel() -> None:
             "美股为最近收盘/盘中最新价，数据来源：新浪财经"
         )
 
+    hk_spot = snapshot.get("hk_index_spot", pd.DataFrame())
+    if not hk_spot.empty:
+        render_index_cards(hk_spot, HK_INDEXES)
+        st.caption(f"港股指数更新于 {stamp}　数据来源：新浪财经")
+
     commodity_spot = snapshot.get("commodity_spot", pd.DataFrame())
     if not commodity_spot.empty:
         items = [(symbol, label) for symbol, _, label in COMMODITIES]
@@ -1779,6 +1871,11 @@ def render_index_panel() -> None:
             f"主要物资价格更新于 {stamp}　"
             "COMEX/NYMEX 期货，数据来源：新浪财经"
         )
+
+    sector_rank = snapshot.get("sector_rank", pd.DataFrame())
+    if sector_rank is not None and not sector_rank.empty:
+        _render_sector_rank(sector_rank)
+        st.caption(f"行业板块排行更新于 {stamp}　数据来源：同花顺")
 
     breadth = snapshot.get("breadth")
     if breadth:
