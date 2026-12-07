@@ -105,6 +105,13 @@ HK_INDEXES = [
     ("HSCEI", "恒生国企"),
 ]
 
+# 科技主要板块（同花顺行业板块名称，用于科技专区展示）
+TECH_SECTORS = [
+    "软件开发", "半导体", "通信设备", "计算机设备", "IT服务",
+    "消费电子", "光学光电子", "元件", "其他电子", "电子化学品",
+    "通信服务", "自动化设备", "游戏", "文化传媒",
+]
+
 PERIODS = {"日K": "daily", "周K": "weekly", "月K": "monthly"}
 RANGES = {"3个月": 90, "6个月": 180, "1年": 365, "3年": 1095, "全部": None}
 REFRESH_OPTIONS = {"关闭": 0, "15秒": 15, "30秒": 30, "60秒": 60}
@@ -1876,6 +1883,12 @@ def render_index_panel() -> None:
     if sector_rank is not None and not sector_rank.empty:
         _render_sector_rank(sector_rank)
         st.caption(f"行业板块排行更新于 {stamp}　数据来源：同花顺")
+
+        tech = sector_rank[sector_rank["板块"].isin(TECH_SECTORS)].copy()
+        if not tech.empty:
+            tech = tech.sort_values("涨跌幅", ascending=False)
+            st.markdown("**科技主要板块**")
+            st.markdown(_sector_table_html(tech), unsafe_allow_html=True)
 
     breadth = snapshot.get("breadth")
     if breadth:
