@@ -504,13 +504,13 @@ def get_hk_index_spot() -> pd.DataFrame:
     return df[["代码", "名称", "最新价", "涨跌额", "涨跌幅"]]
 
 
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=30, show_spinner=False)
 def get_sector_rank() -> pd.DataFrame:
-    """同花顺行业板块涨跌与资金净流入（净流入单位：亿元）。"""
-    df = ak.stock_board_industry_summary_ths().copy()
-    df["板块"] = df["板块"].astype(str)
-    df["涨跌幅"] = pd.to_numeric(df["涨跌幅"], errors="coerce")
-    df["净流入"] = pd.to_numeric(df["净流入"], errors="coerce")
+    """同花顺行业板块（即时）：涨跌幅与资金净额（流入-流出，单位：亿元）。"""
+    df = ak.stock_fund_flow_industry(symbol="即时").copy()
+    df["板块"] = df["行业"].astype(str)
+    df["涨跌幅"] = pd.to_numeric(df["行业-涨跌幅"], errors="coerce")
+    df["净流入"] = pd.to_numeric(df["净额"], errors="coerce")
     df = df.dropna(subset=["涨跌幅"])
     return df[["板块", "涨跌幅", "净流入"]]
 
