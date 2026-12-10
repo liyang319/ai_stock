@@ -10,6 +10,7 @@ import datetime as dt
 import hashlib
 import html
 import json
+import logging
 import os
 import re
 import time
@@ -41,6 +42,10 @@ import strategy_pv_divergence
 import strategy_rsi
 import strategy_trend
 import strategy_turtle
+
+# 定时 fragment 在整页重跑后会被新实例替换，旧定时器偶尔触发会产生一条无影响的
+# INFO 日志（"does not exist anymore ..."）。降为 WARNING，避免刷屏。
+logging.getLogger("streamlit.runtime.app_session").setLevel(logging.WARNING)
 
 st.set_page_config(page_title="老李股票行情助手", page_icon="📈", layout="wide")
 
@@ -415,20 +420,35 @@ def get_fund_flow() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_market_cap_map() -> dict:
-    """全市场总市值（腾讯行情，单位：亿元）：6 位代码 -> 总市值。"""
+def get_tencent_metrics() -> tuple[dict, dict]:
+    """腾讯行情：总市值（亿元）与主力净流入（元），按 6 位代码索引。
+
+    字段：zsz=总市值(亿元)，zljlr=主力净流入(万元)=zllr(主力流入)-zllc(主力流出)。
+    """
     try:
         df = ak.stock_zh_a_spot_tx()
     except Exception:
-        return {}
-    caps = {}
-    for code, zsz in zip(
-        df["code"].astype(str), pd.to_numeric(df["zsz"], errors="coerce")
-    ):
+        return {}, {}
+    caps, mains = {}, {}
+    n = len(df)
+    zszs = (
+        pd.to_numeric(df["zsz"], errors="coerce").tolist()
+        if "zsz" in df.columns else [None] * n
+    )
+    mains_raw = (
+        pd.to_numeric(df["zljlr"], errors="coerce").tolist()
+        if "zljlr" in df.columns else [None] * n
+    )
+    for code, cap, mnet in zip(df["code"].astype(str), zszs, mains_raw):
         m = re.search(r"\d{6}", code)
-        if m and pd.notna(zsz) and zsz > 0:
-            caps[m.group(0)] = float(zsz)
-    return caps
+        if not m:
+            continue
+        c = m.group(0)
+        if pd.notna(cap) and cap > 0:
+            caps[c] = float(cap)
+        if pd.notna(mnet):
+            mains[c] = float(mnet) * 1e4  # 万元 -> 元
+    return caps, mains
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -839,7 +859,8 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
                       chart_df: pd.DataFrame, chart_type: str,
                       period_label: str, range_label: str,
                       prev5_avg_volume: float | None = None,
-                      market_cap_yi: float | None = None) -> None:
+                      market_cap_yi: float | None = None,
+                      main_net_yuan: float | None = None) -> None:
     row = spot[spot["代码"] == code] if not spot.empty else spot.iloc[0:0]
     name = str(row.iloc[0]["名称"]) if not row.empty else ""
     price = to_float(row.iloc[0].get("最新价")) if not row.empty else None
@@ -864,6 +885,7 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
             pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
             turnover_txt = f"{turnover:.2f}%" if turnover is not None else "--"
             net_color = color_of(net)
+            main_color = color_of(main_net_yuan)
             vr_txt = f"{vr:.2f}" if vr is not None else "--"
             vr_color = (
                 UP_COLOR if (vr is not None and vr > 1)
@@ -888,8 +910,10 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
                 f"最高 <span style='color:{UP_COLOR}'>{high_txt}</span>"
                 f"　最低 <span style='color:{DOWN_COLOR}'>{low_txt}</span></div>"
                 f"<div style='font-size:0.72rem;color:#888;margin-top:1px'>"
-                f"净流入 <span style='color:{net_color};font-weight:600'>{fmt_amount(net, signed=True)}</span>"
-                f"　流入 <span style='color:{UP_COLOR}'>{fmt_amount(inflow)}</span>"
+                f"净流入(全部) <span style='color:{net_color};font-weight:600'>{fmt_amount(net, signed=True)}</span>"
+                f"　主力净流入 <span style='color:{main_color};font-weight:600'>{fmt_amount(main_net_yuan, signed=True)}</span></div>"
+                f"<div style='font-size:0.72rem;color:#888;margin-top:1px'>"
+                f"流入 <span style='color:{UP_COLOR}'>{fmt_amount(inflow)}</span>"
                 f"　流出 <span style='color:{DOWN_COLOR}'>{fmt_amount(outflow)}</span></div>",
                 unsafe_allow_html=True,
             )
@@ -1277,6 +1301,7 @@ def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str)
     charts: dict[str, pd.DataFrame] = {}
     prev5_volume: dict[str, float | None] = {}
     market_cap: dict = {}
+    main_net: dict = {}
     if codes:
         try:
             spot = get_a_spot()
@@ -1287,9 +1312,9 @@ def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str)
         except Exception as exc:
             errors.append(f"资金流数据获取失败：{exc}")
         try:
-            market_cap = get_market_cap_map()
+            market_cap, main_net = get_tencent_metrics()
         except Exception:
-            market_cap = {}
+            market_cap, main_net = {}, {}
         for code in codes:
             try:
                 if chart_type == "分时":
@@ -1310,6 +1335,7 @@ def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str)
         "charts": charts,
         "prev5_volume": prev5_volume,
         "market_cap": market_cap,
+        "main_net": main_net,
         "updated": dt.datetime.now(),
         "errors": errors,
     }
@@ -2912,6 +2938,7 @@ def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> 
     charts = snapshot.get("charts", {})
     prev5_map = snapshot.get("prev5_volume", {})
     cap_map = snapshot.get("market_cap", {})
+    main_map = snapshot.get("main_net", {})
     updated = snapshot.get("updated")
     stamp = f"{updated:%H:%M:%S}" if updated else "--"
 
@@ -2933,6 +2960,7 @@ def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> 
                         chart_type, period_label, range_label,
                         prev5_map.get(code),
                         cap_map.get(code),
+                        main_map.get(code),
                     )
             st.caption(f"自选图表更新于 {stamp}")
 
