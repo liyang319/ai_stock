@@ -2664,12 +2664,15 @@ def _render_strategy_ranking() -> None:
             market_value = sum(
                 int(p["quantity"]) * float(p["last_price"]) for p in positions
             )
-            total = float(acc["cash"]) + market_value
+            cash = float(acc["cash"])
+            total = cash + market_value
             count_today = paper_db.count_orders(
                 paper_db.MODE_LIVE, strategy, today
             )
             count_total = paper_db.count_orders(paper_db.MODE_LIVE, strategy)
-            rows.append((strategy, total, count_today, count_total))
+            rows.append(
+                (strategy, total, market_value, cash, count_today, count_total)
+            )
         if not rows:
             st.caption("开启模拟交易后，将按各策略总资产排名。")
             return
@@ -2679,10 +2682,11 @@ def _render_strategy_ranking() -> None:
               "white-space:nowrap")
         header = "".join(
             f"<th style='{th}'>{h}</th>"
-            for h in ("名次", "量化策略名称", "总资产", "今日交易次数", "总交易次数")
+            for h in ("名次", "量化策略名称", "总资产", "持仓金额", "可用金额",
+                      "今日交易次数", "总交易次数")
         )
         body = []
-        for idx, (strategy, total, count_today, count_total) in enumerate(rows, start=1):
+        for idx, (strategy, total, market_value, cash, count_today, count_total) in enumerate(rows, start=1):
             color = strategies.STRATEGY_COLORS.get(strategy, "#111111")
             bg = "#ffffff" if idx % 2 == 1 else "#fafbfc"
             td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
@@ -2691,6 +2695,8 @@ def _render_strategy_ranking() -> None:
                 f"<tr><td style='{td};color:{rank_color};font-weight:600'>{idx}</td>"
                 f"<td style='{td};color:{color};font-weight:600'>{html.escape(strategy)}</td>"
                 f"<td style='{td}'>{total:,.2f}</td>"
+                f"<td style='{td}'>{market_value:,.2f}</td>"
+                f"<td style='{td}'>{cash:,.2f}</td>"
                 f"<td style='{td}'>{count_today}</td>"
                 f"<td style='{td}'>{count_total}</td></tr>"
             )
