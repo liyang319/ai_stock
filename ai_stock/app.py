@@ -124,6 +124,9 @@ REFRESH_OPTIONS = {"关闭": 0, "15秒": 15, "30秒": 30, "60秒": 60}
 MA_PERIODS = (5, 10, 20, 30)
 # 通达信/同花顺习惯：5日白、10日黄、20日紫、30日绿（白底上 5日 用灰色替代）
 MA_COLORS = {5: "#9e9e9e", 10: "#e6a700", 20: "#d000d0", 30: "#00a651"}
+# 成交量均量线（MAVOL）
+VOL_MA_PERIODS = (5, 10, 20)
+VOL_MA_COLORS = {5: "#f97316", 10: "#3b82f6", 20: "#a855f7"}
 PERIOD_UNITS = {"日K": "日", "周K": "周", "月K": "月"}
 
 LOG_COLORS = {"info": "#111111", "debug": "#1e3a8a", "trade": "#111111"}
@@ -552,13 +555,42 @@ def get_hk_index_spot() -> pd.DataFrame:
 
 @st.cache_data(ttl=30, show_spinner=False)
 def get_sector_rank() -> pd.DataFrame:
-    """同花顺行业板块（即时）：涨跌幅与资金净额（流入-流出，单位：亿元）。"""
+    """同花顺行业板块（即时）：涨跌幅、资金净额与成交额（单位：亿元）。"""
     df = ak.stock_fund_flow_industry(symbol="即时").copy()
     df["板块"] = df["行业"].astype(str)
     df["涨跌幅"] = pd.to_numeric(df["行业-涨跌幅"], errors="coerce")
+    inflow = pd.to_numeric(df["流入资金"], errors="coerce")
+    outflow = pd.to_numeric(df["流出资金"], errors="coerce")
     df["净流入"] = pd.to_numeric(df["净额"], errors="coerce")
+    df["成交额"] = inflow + outflow
+    df["净占比"] = df["净流入"] / df["成交额"] * 100
     df = df.dropna(subset=["涨跌幅"])
-    return df[["板块", "涨跌幅", "净流入"]]
+    return df[["板块", "涨跌幅", "净流入", "成交额", "净占比"]]
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def get_limit_stats() -> dict | None:
+    """涨跌停/炸板家数（东财涨停、跌停、炸板池，按当前交易日）。"""
+    trade_date = dt.date.today().strftime("%Y%m%d")
+    try:
+        zt = ak.stock_zt_pool_em(date=trade_date)
+        dt_pool = ak.stock_zt_pool_dtgc_em(date=trade_date)
+        zb = ak.stock_zt_pool_zbgc_em(date=trade_date)
+    except Exception:
+        return None
+    limit_up = 0 if zt is None else len(zt)
+    limit_down = 0 if dt_pool is None else len(dt_pool)
+    broken = 0 if zb is None else len(zb)
+    if limit_up == 0 and limit_down == 0 and broken == 0:
+        return None
+    attempted = limit_up + broken
+    broken_rate = broken / attempted * 100 if attempted > 0 else None
+    return {
+        "limit_up": limit_up,
+        "limit_down": limit_down,
+        "broken": broken,
+        "broken_rate": broken_rate,
+    }
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
@@ -680,6 +712,8 @@ def make_kline_fig(df: pd.DataFrame, title: str = "", height: int = 620,
     df = df.copy()
     for n in MA_PERIODS:
         df[f"MA{n}"] = df["收盘"].rolling(n).mean()
+    for n in VOL_MA_PERIODS:
+        df[f"MAVOL{n}"] = df["成交量"].rolling(n).mean()
 
     vol_colors = np.where(df["收盘"] >= df["开盘"], UP_COLOR, DOWN_COLOR)
     fig = make_subplots(
@@ -707,6 +741,14 @@ def make_kline_fig(df: pd.DataFrame, title: str = "", height: int = 620,
         go.Bar(x=df["日期"], y=df["成交量"], name="成交量", marker_color=vol_colors),
         row=2, col=1,
     )
+    for n in VOL_MA_PERIODS:
+        fig.add_trace(
+            go.Scatter(
+                x=df["日期"], y=df[f"MAVOL{n}"], name=f"MAVOL{n}",
+                mode="lines", line=dict(color=VOL_MA_COLORS[n], width=1.0),
+            ),
+            row=2, col=1,
+        )
     fig.update_layout(
         template="plotly_white",
         height=height,
@@ -860,7 +902,8 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
                       period_label: str, range_label: str,
                       prev5_avg_volume: float | None = None,
                       market_cap_yi: float | None = None,
-                      main_net_yuan: float | None = None) -> None:
+                      main_net_yuan: float | None = None,
+                      prev_day_volume: float | None = None) -> None:
     row = spot[spot["代码"] == code] if not spot.empty else spot.iloc[0:0]
     name = str(row.iloc[0]["名称"]) if not row.empty else ""
     price = to_float(row.iloc[0].get("最新价")) if not row.empty else None
@@ -875,6 +918,7 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
     inflow = to_float(flow_row.iloc[0].get("流入资金")) if not flow_row.empty else None
     outflow = to_float(flow_row.iloc[0].get("流出资金")) if not flow_row.empty else None
     net = to_float(flow_row.iloc[0].get("净额")) if not flow_row.empty else None
+    amount_turnover = to_float(flow_row.iloc[0].get("成交额")) if not flow_row.empty else None
     today_volume = to_float(row.iloc[0].get("成交量")) if not row.empty else None
     vr = _volume_ratio(today_volume, prev5_avg_volume, _trading_minutes_elapsed())
 
@@ -886,6 +930,31 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
             turnover_txt = f"{turnover:.2f}%" if turnover is not None else "--"
             net_color = color_of(net)
             main_color = color_of(main_net_yuan)
+            main_ratio = (
+                main_net_yuan / amount_turnover * 100
+                if main_net_yuan is not None and amount_turnover and amount_turnover > 0
+                else None
+            )
+            main_ratio_txt = (
+                f"（占成交额 {main_ratio:+.1f}%）" if main_ratio is not None else ""
+            )
+            vol_vs_ma5 = (
+                today_volume / prev5_avg_volume
+                if today_volume and prev5_avg_volume and prev5_avg_volume > 0
+                else None
+            )
+            vol_vs_prev = (
+                (today_volume - prev_day_volume) / prev_day_volume * 100
+                if today_volume is not None and prev_day_volume and prev_day_volume > 0
+                else None
+            )
+            vol_ma5_txt = f"{vol_vs_ma5:.2f}x" if vol_vs_ma5 is not None else "--"
+            vol_ma5_color = (
+                UP_COLOR if (vol_vs_ma5 is not None and vol_vs_ma5 > 1)
+                else DOWN_COLOR if (vol_vs_ma5 is not None and vol_vs_ma5 < 1) else FLAT_COLOR
+            )
+            vol_prev_txt = f"{vol_vs_prev:+.1f}%" if vol_vs_prev is not None else "--"
+            vol_prev_color = color_of(vol_vs_prev)
             vr_txt = f"{vr:.2f}" if vr is not None else "--"
             vr_color = (
                 UP_COLOR if (vr is not None and vr > 1)
@@ -910,10 +979,15 @@ def render_watch_card(col, code: str, spot: pd.DataFrame, flow: pd.DataFrame,
                 f"最高 <span style='color:{UP_COLOR}'>{high_txt}</span>"
                 f"　最低 <span style='color:{DOWN_COLOR}'>{low_txt}</span></div>"
                 f"<div style='font-size:0.72rem;color:#888;margin-top:1px'>"
-                f"净流入(全部) <span style='color:{net_color};font-weight:600'>{fmt_amount(net, signed=True)}</span>"
-                f"　主力净流入 <span style='color:{main_color};font-weight:600'>{fmt_amount(main_net_yuan, signed=True)}</span></div>"
+                f"今日量/5日均量 <span style='color:{vol_ma5_color};font-weight:600'>{vol_ma5_txt}</span>"
+                f"　较前日 <span style='color:{vol_prev_color};font-weight:600'>{vol_prev_txt}</span></div>"
                 f"<div style='font-size:0.72rem;color:#888;margin-top:1px'>"
-                f"流入 <span style='color:{UP_COLOR}'>{fmt_amount(inflow)}</span>"
+                f"净流入(全部) <span style='color:{net_color};font-weight:600'>{fmt_amount(net, signed=True)}</span>"
+                f"　主力净流入 <span style='color:{main_color};font-weight:600'>{fmt_amount(main_net_yuan, signed=True)}</span>"
+                f"<span style='color:{main_color}'>{main_ratio_txt}</span></div>"
+                f"<div style='font-size:0.72rem;color:#888;margin-top:1px'>"
+                f"成交额 <span style='color:#333'>{fmt_amount(amount_turnover)}</span>"
+                f"　流入 <span style='color:{UP_COLOR}'>{fmt_amount(inflow)}</span>"
                 f"　流出 <span style='color:{DOWN_COLOR}'>{fmt_amount(outflow)}</span></div>",
                 unsafe_allow_html=True,
             )
@@ -1102,6 +1176,10 @@ def collect_index_snapshot() -> dict:
     except Exception as exc:
         sector_rank = pd.DataFrame()
         errors.append(f"板块排行获取失败：{exc}")
+    try:
+        limit_stats = get_limit_stats()
+    except Exception:
+        limit_stats = None
 
     # 两市成交额优先取指数口径（上证指数 + 深证综指），与交易软件一致
     market_amount = None
@@ -1214,15 +1292,26 @@ def collect_index_snapshot() -> dict:
 
     main_flow = collect_main_fund_tiers()
 
-    # 全市场总成交额较前日增减量：记录今日总量，取上一记录日对比
+    # 全市场总成交额较前日/近5日/近20日对比：记录今日总量，取历史记录计算
     market_amount_delta = None
+    market_amount_vs_ma5 = None
+    market_amount_vs_ma20 = None
     if market_amount and market_amount > 0:
         today = dt.date.today().strftime("%Y-%m-%d")
         try:
+            hist = db_log.get_recent_market_turnover(today, 20)
             db_log.save_market_turnover(today, market_amount)
-            prev_amount = db_log.get_prev_market_turnover(today)
+            prev_amount = hist[0] if hist else None
             if prev_amount and prev_amount > 0:
                 market_amount_delta = float(market_amount) - prev_amount
+            if len(hist) >= 5:
+                ma5 = sum(hist[:5]) / 5
+                if ma5 > 0:
+                    market_amount_vs_ma5 = (float(market_amount) / ma5 - 1) * 100
+            if len(hist) >= 20:
+                ma20 = sum(hist[:20]) / 20
+                if ma20 > 0:
+                    market_amount_vs_ma20 = (float(market_amount) / ma20 - 1) * 100
         except Exception as exc:
             errors.append(f"成交额历史记录失败：{exc}")
 
@@ -1232,10 +1321,13 @@ def collect_index_snapshot() -> dict:
         "commodity_spot": commodity_spot,
         "hk_index_spot": hk_index_spot,
         "sector_rank": sector_rank,
+        "limit_stats": limit_stats,
         "breadth": breadth,
         "breadth_source": breadth_source,
         "market_amount": market_amount,
         "market_amount_delta": market_amount_delta,
+        "market_amount_vs_ma5": market_amount_vs_ma5,
+        "market_amount_vs_ma20": market_amount_vs_ma20,
         "market_amount_sh": market_amount_sh,
         "market_amount_sz": market_amount_sz,
         "market_amount_bj": market_amount_bj,
@@ -1247,20 +1339,26 @@ def collect_index_snapshot() -> dict:
     }
 
 
-def _prev5_avg_volume(code: str) -> float | None:
-    """最近 5 个交易日（不含今日）的平均成交量，用于量比计算。"""
+def _recent_prior_volumes(code: str, n: int = 5) -> list[float]:
+    """最近 n 个交易日（不含今日）的成交量，新 -> 旧。"""
     today = dt.date.today()
     start = (today - dt.timedelta(days=20)).strftime("%Y%m%d")
     end = today.strftime("%Y%m%d")
     df = get_kline(code, "daily", start, end)
     if df is None or df.empty or "成交量" not in df.columns:
-        return None
+        return []
     dates = pd.to_datetime(df["日期"]).dt.date
     vols = pd.to_numeric(df["成交量"], errors="coerce")
     hist = vols[(dates < today) & vols.notna()]
     if hist.empty:
-        return None
-    return float(hist.tail(5).mean())
+        return []
+    return [float(v) for v in hist.tail(n).tolist()][::-1]
+
+
+def _prev5_avg_volume(code: str) -> float | None:
+    """最近 5 个交易日（不含今日）的平均成交量，用于量比计算。"""
+    vols = _recent_prior_volumes(code, 5)
+    return sum(vols) / len(vols) if vols else None
 
 
 def _trading_minutes_elapsed(now: dt.datetime | None = None) -> int:
@@ -1300,6 +1398,7 @@ def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str)
     flow = pd.DataFrame()
     charts: dict[str, pd.DataFrame] = {}
     prev5_volume: dict[str, float | None] = {}
+    prev_day_volume: dict[str, float | None] = {}
     market_cap: dict = {}
     main_net: dict = {}
     if codes:
@@ -1325,15 +1424,19 @@ def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str)
                 charts[code] = pd.DataFrame()
                 errors.append(f"{code} 图表获取失败：{exc}")
             try:
-                prev5_volume[code] = _prev5_avg_volume(code)
+                vols = _recent_prior_volumes(code, 5)
+                prev5_volume[code] = sum(vols) / len(vols) if vols else None
+                prev_day_volume[code] = vols[0] if vols else None
             except Exception:
                 prev5_volume[code] = None
+                prev_day_volume[code] = None
     return {
         "key": (codes, chart_type, period_label, range_label),
         "spot": spot,
         "flow": flow,
         "charts": charts,
         "prev5_volume": prev5_volume,
+        "prev_day_volume": prev_day_volume,
         "market_cap": market_cap,
         "main_net": main_net,
         "updated": dt.datetime.now(),
@@ -1751,7 +1854,9 @@ def refresh_snapshots() -> None:
 
 def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
                           market_amount_sz, market_amount_bj, market_amount_delta,
-                          flow_agg, breadth_source: str, hsgt, main_flow) -> None:
+                          market_amount_vs_ma5, market_amount_vs_ma20,
+                          flow_agg, breadth_source: str, hsgt, main_flow,
+                          limit_stats: dict | None = None) -> None:
     up, down, flat = breadth["up"], breadth["down"], breadth["flat"]
     total = breadth["total"] or 1
     up_w = up / total * 100
@@ -1775,13 +1880,25 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
             "</div>"
         )
 
+    amount_base = float(market_amount) if market_amount else None
+    north_ratio = (
+        hsgt["north_net"] / amount_base * 100
+        if hsgt and hsgt.get("north_disclosed") and amount_base else None
+    )
+    main_ratio = (
+        main_flow.get("主力") / amount_base * 100
+        if main_flow and main_flow.get("主力") is not None and amount_base else None
+    )
     parts = []
     if hsgt:
         if hsgt.get("north_disclosed"):
+            north_ratio_txt = (
+                f"（占成交额 {north_ratio:+.1f}%）" if north_ratio is not None else ""
+            )
             parts.append(
                 "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>北向资金 "
                 f"<span style='color:{color_of(hsgt['north_net'])};font-weight:600'>"
-                f"{fmt_amount(hsgt['north_net'], signed=True)}</span></span>"
+                f"{fmt_amount(hsgt['north_net'], signed=True)}</span>{north_ratio_txt}</span>"
             )
         else:
             parts.append(
@@ -1798,10 +1915,13 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
             value = main_flow.get(name)
             if value is None:
                 continue
+            ratio_txt = ""
+            if name == "主力" and main_ratio is not None:
+                ratio_txt = f"（占成交额 {main_ratio:+.1f}%）"
             parts.append(
                 f"<span style='color:#888;font-size:0.88rem;white-space:nowrap'>{name}净流入 "
                 f"<span style='color:{color_of(value)};font-weight:600'>"
-                f"{fmt_amount(value, signed=True)}</span></span>"
+                f"{fmt_amount(value, signed=True)}</span>{ratio_txt}</span>"
             )
     else:
         parts.append(
@@ -1844,11 +1964,36 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
             f"<span style='color:{delta_color};font-weight:600'>"
             f"{fmt_amount(market_amount_delta, signed=True)}</span></span>"
         )
+    for label, ratio in (("较5日均", market_amount_vs_ma5), ("较20日均", market_amount_vs_ma20)):
+        if ratio is None:
+            continue
+        ratio_color = UP_COLOR if ratio > 0 else DOWN_COLOR if ratio < 0 else FLAT_COLOR
+        amount_parts.append(
+            f"<span style='color:#888;font-size:0.88rem;white-space:nowrap'>{label} "
+            f"<span style='color:{ratio_color};font-weight:600'>{ratio:+.1f}%</span></span>"
+        )
     amount_html = (
         "<div style='display:flex;align-items:center;gap:18px;flex-wrap:wrap'>"
         "<span style='color:#555;font-size:0.92rem;white-space:nowrap'>市场成交额</span>"
         + "".join(amount_parts) + "</div>"
     )
+
+    limit_html = ""
+    if limit_stats:
+        br = limit_stats.get("broken_rate")
+        br_txt = f"{br:.1f}%" if br is not None else "--"
+        limit_html = (
+            "<div style='display:flex;align-items:center;gap:18px;flex-wrap:wrap'>"
+            "<span style='color:#555;font-size:0.92rem;white-space:nowrap'>涨跌停情绪</span>"
+            f"<span style='color:{UP_COLOR};font-weight:600;white-space:nowrap'>"
+            f"涨停 {limit_stats['limit_up']:,} 家</span>"
+            f"<span style='color:{DOWN_COLOR};font-weight:600;white-space:nowrap'>"
+            f"跌停 {limit_stats['limit_down']:,} 家</span>"
+            f"<span style='color:#888;white-space:nowrap'>炸板 {limit_stats['broken']:,} 家</span>"
+            f"<span style='color:#888;white-space:nowrap'>炸板率 "
+            f"<span style='color:#f59e0b;font-weight:600'>{br_txt}</span></span>"
+            "</div>"
+        )
 
     st.markdown(
         f"""<div style="border:1px solid #e6e6e6;border-radius:12px;padding:10px 14px;background:#fff;display:flex;flex-direction:column;gap:6px;margin-top:6px">
@@ -1865,6 +2010,7 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
 </div>
 <span style="color:#999;font-size:0.78rem;white-space:nowrap">共 {total:,} 只</span>
 </div>
+{limit_html}
 {flow_html}
 {money_html}
 {amount_html}
@@ -1876,11 +2022,18 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
 def _sector_table_html(df: pd.DataFrame) -> str:
     th = ("background:#f7f8fa;padding:6px 8px;font-weight:600;text-align:center;"
           "border-bottom:1px solid #e6e6e6;white-space:nowrap")
-    header = (
-        f"<th style='{th};text-align:left'>板块</th>"
-        f"<th style='{th}'>涨跌幅</th>"
-        f"<th style='{th}'>净流入</th>"
-    )
+    has_turnover = "成交额" in df.columns
+    has_ratio = "净占比" in df.columns
+    header_cells = [
+        f"<th style='{th};text-align:left'>板块</th>",
+        f"<th style='{th}'>涨跌幅</th>",
+        f"<th style='{th}'>净流入</th>",
+    ]
+    if has_turnover:
+        header_cells.append(f"<th style='{th}'>成交额</th>")
+    if has_ratio:
+        header_cells.append(f"<th style='{th}'>净占比</th>")
+    header = "".join(header_cells)
     body = []
     for idx, (_, r) in enumerate(df.iterrows()):
         pct = float(r["涨跌幅"]) if pd.notna(r.get("涨跌幅")) else None
@@ -1889,11 +2042,20 @@ def _sector_table_html(df: pd.DataFrame) -> str:
         td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
         pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
         net_txt = f"{net:+.2f}亿" if net is not None else "--"
-        body.append(
+        cells = (
             f"<tr><td style='{td};text-align:left'>{html.escape(str(r['板块']))}</td>"
             f"<td style='{td};color:{color_of(pct)};font-weight:600'>{pct_txt}</td>"
-            f"<td style='{td};color:{color_of(net)}'>{net_txt}</td></tr>"
+            f"<td style='{td};color:{color_of(net)}'>{net_txt}</td>"
         )
+        if has_turnover:
+            turnover = float(r["成交额"]) if pd.notna(r.get("成交额")) else None
+            turnover_txt = f"{turnover:.1f}亿" if turnover is not None else "--"
+            cells += f"<td style='{td}'>{turnover_txt}</td>"
+        if has_ratio:
+            ratio = float(r["净占比"]) if pd.notna(r.get("净占比")) else None
+            ratio_txt = f"{ratio:+.1f}%" if ratio is not None else "--"
+            cells += f"<td style='{td};color:{color_of(ratio)}'>{ratio_txt}</td>"
+        body.append(cells + "</tr>")
     return (
         "<div style='border:1px solid #eee;border-radius:8px;overflow:hidden'>"
         "<table style='width:100%;border-collapse:collapse;font-size:0.82rem'>"
@@ -1966,10 +2128,13 @@ def render_index_panel() -> None:
             snapshot.get("market_amount_sz"),
             snapshot.get("market_amount_bj"),
             snapshot.get("market_amount_delta"),
+            snapshot.get("market_amount_vs_ma5"),
+            snapshot.get("market_amount_vs_ma20"),
             snapshot.get("flow_agg"),
             snapshot.get("breadth_source", "沪深京·含北交所"),
             snapshot.get("hsgt"),
             snapshot.get("main_flow"),
+            snapshot.get("limit_stats"),
         )
 
     errors = snapshot.get("errors") or []
@@ -2937,6 +3102,7 @@ def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> 
     flow = snapshot.get("flow", pd.DataFrame())
     charts = snapshot.get("charts", {})
     prev5_map = snapshot.get("prev5_volume", {})
+    prev_day_map = snapshot.get("prev_day_volume", {})
     cap_map = snapshot.get("market_cap", {})
     main_map = snapshot.get("main_net", {})
     updated = snapshot.get("updated")
@@ -2961,6 +3127,7 @@ def render_watch_panel(chart_type: str, period_label: str, range_label: str) -> 
                         prev5_map.get(code),
                         cap_map.get(code),
                         main_map.get(code),
+                        prev_day_map.get(code),
                     )
             st.caption(f"自选图表更新于 {stamp}")
 

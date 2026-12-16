@@ -91,6 +91,17 @@ def get_prev_market_turnover(trade_date: str) -> float | None:
     return float(row[0]) if row else None
 
 
+def get_recent_market_turnover(trade_date: str, limit: int = 20) -> list[float]:
+    """取早于指定日期、最近的若干个记录日总成交额（新 -> 旧）。"""
+    with closing(_open(MAIN_DB)) as conn:
+        rows = conn.execute(
+            "SELECT total_amount FROM market_turnover WHERE trade_date < ? "
+            "ORDER BY trade_date DESC LIMIT ?",
+            (str(trade_date), int(limit)),
+        ).fetchall()
+    return [float(r[0]) for r in rows]
+
+
 def ensure_database(path: Path | None = None) -> None:
     target = path or MAIN_DB
     with _LOCK, closing(_open(target)) as conn:
