@@ -154,6 +154,9 @@ STORE_BUTTON_CSS = (
 WATCHLIST_FILE = Path(
     os.environ.get("WATCHLIST_FILE", Path(__file__).with_name("watchlist.json"))
 )
+AI_CONFIG_FILE = Path(
+    os.environ.get("AI_CONFIG_FILE", Path(__file__).with_name("ai_config.json"))
+)
 
 
 def normalize_code(raw: str) -> str:
@@ -272,6 +275,22 @@ def save_watchlist(codes: list[str]) -> None:
         )
     except Exception as exc:
         st.warning(f"自选列表保存失败：{exc}")
+
+
+def load_ai_config() -> dict:
+    try:
+        data = json.loads(AI_CONFIG_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ai_config(values: dict) -> None:
+    cfg = load_ai_config()
+    cfg.update(values)
+    AI_CONFIG_FILE.write_text(
+        json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
 
 
 def add_log(message: str, level: str = "info", color: str | None = None,
@@ -3304,6 +3323,313 @@ def page_paper() -> None:
         refresh_frag()
 
 
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+
+
+def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat") -> str:
+    """调用 DeepSeek Chat Completion 接口，返回分析文本。"""
+    import requests
+
+    resp = requests.post(
+        DEEPSEEK_API_URL,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "你是一名严谨、客观的A股行情分析助手，只依据给定数据进行分析，"
+                        "不臆造数据；结论需谨慎，并声明不构成投资建议。"
+                    ),
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.5,
+            "stream": False,
+        },
+        timeout=120,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"DeepSeek 接口返回 {resp.status_code}: {resp.text[:200]}")
+    data = resp.json()
+    return data["choices"][0]["message"]["content"]
+
+
+def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
+                      prev5_map, prev_day_map) -> str:
+    """组织单只股票的分析素材（实时/量能/资金/技术与近5日走势）。"""
+    lines = [f"### {code} {name}"]
+    row = spot[spot["代码"] == code] if not spot.empty else spot.iloc[0:0]
+    flow_row = flow[flow["代码"] == code] if not flow.empty else flow.iloc[0:0]
+
+    def sp(col):
+        return to_float(row.iloc[0].get(col)) if not row.empty else None
+
+    def fl(col):
+        return to_float(flow_row.iloc[0].get(col)) if not flow_row.empty else None
+
+    def f(v, d=2, suf=""):
+        return f"{v:.{d}f}{suf}" if v is not None else "--"
+
+    def fp(v, d=2):
+        return f"{v:+.{d}f}%" if v is not None else "--"
+
+    price, pct, prev_close = sp("最新价"), sp("涨跌幅"), sp("昨收")
+    high, low, today_vol = sp("最高"), sp("最低"), sp("成交量")
+    turnover, net, flow_amt = fl("换手率"), fl("净额"), fl("成交额")
+    cap, main_net = cap_map.get(code), main_map.get(code)
+    prev5, prev_day = prev5_map.get(code), prev_day_map.get(code)
+    vr = _volume_ratio(today_vol, prev5, _trading_minutes_elapsed())
+    main_ratio = (main_net / flow_amt * 100) if (main_net is not None and flow_amt) else None
+    vol_ma5_ratio = (today_vol / prev5) if (today_vol and prev5 and prev5 > 0) else None
+    vol_prev_pct = (
+        (today_vol - prev_day) / prev_day * 100
+        if (today_vol is not None and prev_day and prev_day > 0) else None
+    )
+
+    lines.append(
+        "- 实时：" + "，".join([
+            f"最新价 {f(price)}", f"涨跌幅 {fp(pct)}", f"昨收 {f(prev_close)}",
+            f"今开 {f(sp('今开'))}", f"最高 {f(high)}", f"最低 {f(low)}",
+        ])
+    )
+    lines.append(
+        "- 量能：" + "，".join([
+            f"成交量 {f(today_vol, 0)}", f"量比 {f(vr)}",
+            f"换手率 {f(turnover, 2, '%')}",
+            f"今日量/5日均量 {f(vol_ma5_ratio, 2, 'x')}", f"较前日 {fp(vol_prev_pct, 1)}",
+            f"成交额 {fmt_amount(flow_amt)}",
+        ])
+    )
+    lines.append(
+        "- 资金：" + "，".join([
+            f"净流入(全部) {fmt_amount(net, signed=True)}",
+            f"主力净流入 {fmt_amount(main_net, signed=True)}",
+            f"主力净占比 {fp(main_ratio, 1)}",
+        ])
+    )
+    lines.append(f"- 市值：{fmt_market_cap(cap)}")
+
+    try:
+        today = dt.date.today()
+        start = (today - dt.timedelta(days=120)).strftime("%Y%m%d")
+        end = today.strftime("%Y%m%d")
+        daily = get_kline(code, "daily", start, end)
+        if daily is not None and not daily.empty:
+            daily = daily.sort_values("日期").reset_index(drop=True)
+            close = pd.to_numeric(daily["收盘"], errors="coerce")
+
+            def last_ma(n):
+                return float(close.rolling(n).mean().iloc[-1]) if len(close) >= n else None
+
+            def chg(n):
+                if len(close) > n and close.iloc[-1 - n]:
+                    return float((close.iloc[-1] / close.iloc[-1 - n] - 1) * 100)
+                return None
+
+            ma_txt = "，".join(f"MA{n} {f(last_ma(n))}" for n in (5, 10, 20, 60))
+            lines.append(
+                f"- 日K技术：{ma_txt}；近5日 {fp(chg(5))}，近20日 {fp(chg(20))}"
+            )
+            recent = daily.tail(60)
+            hi60 = to_float(pd.to_numeric(recent["最高"], errors="coerce").max())
+            lo60 = to_float(pd.to_numeric(recent["最低"], errors="coerce").min())
+            lines.append(f"- 近60日区间：最高 {f(hi60)}，最低 {f(lo60)}")
+            tail5 = []
+            for _, r in daily.tail(5).iterrows():
+                d = pd.to_datetime(r["日期"]).strftime("%m-%d")
+                c = to_float(r["收盘"])
+                o = to_float(r["开盘"])
+                cp = ((c - o) / o * 100) if (c is not None and o) else None
+                tail5.append(f"{d} 收{f(c)}({fp(cp)}) 量{f(to_float(r['成交量']), 0)}")
+            lines.append("- 近5个交易日：" + "；".join(tail5))
+    except Exception:
+        pass
+    return "\n".join(lines)
+
+
+def _market_ai_context(snapshot: dict) -> str:
+    """组织大盘与市场环境素材。"""
+    lines = []
+    idx = snapshot.get("index_spot", pd.DataFrame())
+    if isinstance(idx, pd.DataFrame) and not idx.empty:
+        parts = []
+        for code, label in INDEXES:
+            r = idx[idx["代码"] == code]
+            if r.empty:
+                continue
+            p = to_float(r.iloc[0].get("最新价"))
+            pct = to_float(r.iloc[0].get("涨跌幅"))
+            p_txt = f"{p:.2f}" if p is not None else "--"
+            pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
+            parts.append(f"{label} {p_txt}（{pct_txt}）")
+        if parts:
+            lines.append("指数：" + "；".join(parts))
+    b = snapshot.get("breadth")
+    if b:
+        lines.append(
+            f"涨跌家数（{snapshot.get('breadth_source', '')}）："
+            f"上涨 {b['up']}，平盘 {b['flat']}，下跌 {b['down']}，共 {b['total']} 只"
+        )
+    amt = snapshot.get("market_amount")
+    if amt:
+        s = f"两市成交额：{fmt_amount(amt)}"
+        d = snapshot.get("market_amount_delta")
+        if d is not None:
+            s += f"（较前日 {fmt_amount(d, signed=True)}）"
+        m5 = snapshot.get("market_amount_vs_ma5")
+        m20 = snapshot.get("market_amount_vs_ma20")
+        if m5 is not None:
+            s += f"，较5日均 {m5:+.1f}%"
+        if m20 is not None:
+            s += f"，较20日均 {m20:+.1f}%"
+        lines.append(s)
+    ls = snapshot.get("limit_stats")
+    if ls:
+        br = ls.get("broken_rate")
+        br_txt = f"{br:.1f}%" if br is not None else "--"
+        lines.append(
+            f"涨跌停：涨停 {ls['limit_up']}，跌停 {ls['limit_down']}，"
+            f"炸板 {ls['broken']}，炸板率 {br_txt}"
+        )
+    mf = snapshot.get("main_flow")
+    if mf:
+        lines.append(
+            "主力资金：" + "，".join(
+                f"{k}净流入 {fmt_amount(v, signed=True)}" for k, v in mf.items()
+            )
+        )
+    hs = snapshot.get("hsgt")
+    if hs:
+        if hs.get("north_disclosed"):
+            lines.append(f"北向资金净买额：{fmt_amount(hs['north_net'], signed=True)}")
+        lines.append(f"南向资金净买额：{fmt_amount(hs['south_net'], signed=True)}")
+    sectors = snapshot.get("sector_rank", pd.DataFrame())
+    if isinstance(sectors, pd.DataFrame) and not sectors.empty:
+        top = sectors.sort_values("涨跌幅", ascending=False).head(5)
+        bottom = sectors.sort_values("涨跌幅", ascending=True).head(5)
+        lines.append(
+            "涨幅前5板块：" + "，".join(
+                f"{r['板块']}({r['涨跌幅']:+.2f}%)" for _, r in top.iterrows()
+            )
+        )
+        lines.append(
+            "跌幅前5板块：" + "，".join(
+                f"{r['板块']}({r['涨跌幅']:+.2f}%)" for _, r in bottom.iterrows()
+            )
+        )
+    return "\n".join(lines)
+
+
+def _build_ai_prompt(market_text: str, stock_texts: list[str]) -> str:
+    return (
+        "请基于以下 A 股行情数据，对所给自选股逐一做客观分析并给出操作建议。\n"
+        "要求：\n"
+        "1. 每只股票单独成段，先给出明确结论（加仓/持有/减仓/观望 之一），"
+        "再列 2-3 条依据（技术面、量能、资金面）。\n"
+        "2. 指出关键支撑/压力或风险点。\n"
+        "3. 结合大盘与板块环境综合判断。\n"
+        "4. 最后声明：仅供参考，不构成投资建议。\n\n"
+        "【大盘与市场】\n" + market_text + "\n\n"
+        "【自选股数据】\n" + "\n\n".join(stock_texts)
+    )
+
+
+def page_ai() -> None:
+    st.title("🤖 AI 分析")
+    _bootstrap_state()
+
+    if "deepseek_api_key" not in st.session_state:
+        st.session_state["deepseek_api_key"] = (
+            load_ai_config().get("deepseek_api_key")
+            or os.environ.get("DEEPSEEK_API_KEY", "")
+        )
+    if "deepseek_key_input" not in st.session_state:
+        st.session_state["deepseek_key_input"] = st.session_state["deepseek_api_key"]
+
+    with st.container(border=True):
+        st.subheader("DeepSeek API Key")
+        api_key_input = st.text_input(
+            "API Key", type="password", key="deepseek_key_input", placeholder="sk-...",
+        )
+        st.caption("API Key 保存在本地 ai_config.json，仅在本机使用。")
+        if st.button("保存 API Key", key="save_deepseek_key"):
+            key = (api_key_input or "").strip()
+            st.session_state["deepseek_api_key"] = key
+            try:
+                save_ai_config({"deepseek_api_key": key})
+                st.success("API Key 已保存")
+            except Exception as exc:
+                st.error(f"保存失败：{exc}")
+
+    st.divider()
+    codes = list(st.session_state.get("watchlist", []))
+    if not codes:
+        st.info("自选看板为空，请先在「股市行情」页添加自选股。")
+        return
+    try:
+        stock_index = get_stock_index()
+        name_map = dict(zip(stock_index["代码"], stock_index["名称"]))
+    except Exception:
+        name_map = {}
+
+    st.subheader("选择要分析的股票")
+    selected = []
+    cols = st.columns(3)
+    for i, code in enumerate(codes):
+        label = f"{name_map.get(code) or code}（{code}）"
+        with cols[i % 3]:
+            if st.checkbox(label, key=f"ai_pick_{code}"):
+                selected.append(code)
+
+    if st.button("AI分析", type="primary", key="ai_run_btn"):
+        api_key = (api_key_input or st.session_state.get("deepseek_api_key") or "").strip()
+        if not api_key:
+            st.warning("请先填写并保存 DeepSeek API Key。")
+        elif not selected:
+            st.warning("请至少勾选一只股票。")
+        else:
+            with st.spinner("AI 正在分析，请稍候..."):
+                try:
+                    snapshot = st.session_state.get("index_snapshot") or {}
+                    if not snapshot:
+                        snapshot = collect_index_snapshot()
+                        st.session_state["index_snapshot"] = snapshot
+                    spot = get_a_spot()
+                    flow = get_fund_flow()
+                    cap_map, main_map = get_tencent_metrics()
+                    prev5_map, prev_day_map = {}, {}
+                    for c in selected:
+                        vols = _recent_prior_volumes(c, 5)
+                        prev5_map[c] = sum(vols) / len(vols) if vols else None
+                        prev_day_map[c] = vols[0] if vols else None
+                    market_text = _market_ai_context(snapshot)
+                    stock_texts = [
+                        _stock_ai_context(
+                            c, name_map.get(c, c), spot, flow,
+                            cap_map, main_map, prev5_map, prev_day_map,
+                        )
+                        for c in selected
+                    ]
+                    prompt = _build_ai_prompt(market_text, stock_texts)
+                    st.session_state["ai_last_result"] = _call_deepseek(api_key, prompt)
+                    st.session_state.pop("ai_last_error", None)
+                except Exception as exc:
+                    st.session_state["ai_last_error"] = str(exc)
+
+    err = st.session_state.pop("ai_last_error", None)
+    if err:
+        st.error(f"AI 分析失败：{err}")
+    result = st.session_state.get("ai_last_result")
+    if result:
+        st.subheader("分析结果")
+        st.markdown(result)
+
+
 def page_help() -> None:
     st.markdown(
         """<style>
@@ -3478,6 +3804,7 @@ if __name__ == "__main__":
     navigation = st.navigation([
         st.Page(page_market, title="股市行情", icon=":material/candlestick_chart:", default=True),
         st.Page(page_paper, title="模拟盘", icon=":material/account_balance_wallet:"),
+        st.Page(page_ai, title="AI分析", icon=":material/smart_toy:"),
         st.Page(page_help, title="帮助", icon=":material/help_outline:"),
     ])
     navigation.run()
