@@ -490,7 +490,10 @@ def get_hsgt_summary() -> pd.DataFrame:
 
 def collect_main_fund_tiers():
     """东方财富大盘分级资金流（主力/超大单/大单/中单/小单），限流时静默降级。"""
-    last_fail = st.session_state.get("em_flow_fail_ts", 0.0)
+    try:
+        last_fail = float(st.session_state.get("em_flow_fail_ts", 0.0) or 0.0)
+    except Exception:
+        last_fail = 0.0
     if time.time() - last_fail < 600:
         return None
     try:
@@ -506,7 +509,10 @@ def collect_main_fund_tiers():
         tiers = {label: float(last[col]) for col, label in mapping.items() if col in df.columns}
         return tiers or None
     except Exception:
-        st.session_state["em_flow_fail_ts"] = time.time()
+        try:
+            st.session_state["em_flow_fail_ts"] = time.time()
+        except Exception:
+            pass
         return None
 
 
@@ -3381,11 +3387,39 @@ def _write_ai_job(job: dict) -> None:
         pass
 
 
-def _start_ai_job(job_id: str, api_key: str, prompt: str) -> None:
-    """后台线程调用 DeepSeek，并把结果写入任务文件（不依赖页面/会话）。"""
+def _start_ai_job(job_id: str, api_key: str, selected: list[str],
+                  snapshot: dict, name_map: dict, ctx=None) -> None:
+    """后台线程：准备行情/大盘数据并调用 DeepSeek，结果写入任务文件。
+
+    整个过程不依赖页面渲染，切换页面不会中断；结果持久化到 ai_job.json。
+    """
 
     def worker():
+        if ctx is not None:
+            try:
+                from streamlit.runtime.scriptrunner import add_script_run_ctx
+                add_script_run_ctx(ctx=ctx)
+            except Exception:
+                pass
         try:
+            snap = snapshot or collect_index_snapshot()
+            spot = get_a_spot()
+            flow = get_fund_flow()
+            cap_map, main_map = get_tencent_metrics()
+            prev5_map, prev_day_map = {}, {}
+            for c in selected:
+                vols = _recent_prior_volumes(c, 5)
+                prev5_map[c] = sum(vols) / len(vols) if vols else None
+                prev_day_map[c] = vols[0] if vols else None
+            market_text = _market_ai_context(snap)
+            stock_texts = [
+                _stock_ai_context(
+                    c, name_map.get(c, c), spot, flow,
+                    cap_map, main_map, prev5_map, prev_day_map,
+                )
+                for c in selected
+            ]
+            prompt = _build_ai_prompt(market_text, stock_texts)
             result = _call_deepseek(api_key, prompt)
             job = _read_ai_job()
             if job.get("id") == job_id:
@@ -3668,13 +3702,20 @@ def page_ai() -> None:
         name_map = {}
 
     st.subheader("选择要分析的股票")
+    if not isinstance(st.session_state.get("ai_selected_codes"), set):
+        st.session_state["ai_selected_codes"] = set()
+    saved_selected = st.session_state["ai_selected_codes"]
     selected = []
     cols = st.columns(3)
     for i, code in enumerate(codes):
         label = f"{name_map.get(code) or code}（{code}）"
         with cols[i % 3]:
-            if st.checkbox(label, key=f"ai_pick_{code}"):
+            checked = st.checkbox(
+                label, value=(code in saved_selected), key=f"ai_pick_{code}",
+            )
+            if checked:
                 selected.append(code)
+    st.session_state["ai_selected_codes"] = set(selected)
 
     job = _read_ai_job()
     is_running = _ai_job_running(job)
@@ -3687,52 +3728,25 @@ def page_ai() -> None:
         elif is_running:
             st.warning("上一轮分析仍在进行中，请稍候。")
         else:
-            with st.spinner("正在准备分析数据..."):
-                try:
-                    snapshot = st.session_state.get("index_snapshot") or {}
-                    if not snapshot:
-                        snapshot = collect_index_snapshot()
-                        st.session_state["index_snapshot"] = snapshot
-                    spot = get_a_spot()
-                    flow = get_fund_flow()
-                    cap_map, main_map = get_tencent_metrics()
-                    prev5_map, prev_day_map = {}, {}
-                    for c in selected:
-                        vols = _recent_prior_volumes(c, 5)
-                        prev5_map[c] = sum(vols) / len(vols) if vols else None
-                        prev_day_map[c] = vols[0] if vols else None
-                    market_text = _market_ai_context(snapshot)
-                    stock_texts = [
-                        _stock_ai_context(
-                            c, name_map.get(c, c), spot, flow,
-                            cap_map, main_map, prev5_map, prev_day_map,
-                        )
-                        for c in selected
-                    ]
-                    prompt = _build_ai_prompt(market_text, stock_texts)
-                    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    job_id = uuid.uuid4().hex
-                    _write_ai_job({
-                        "id": job_id,
-                        "status": "running",
-                        "result": "",
-                        "error": "",
-                        "selected": selected,
-                        "started_at": now_str,
-                        "finished_at": "",
-                    })
-                    _start_ai_job(job_id, api_key, prompt)
-                except Exception as exc:
-                    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    _write_ai_job({
-                        "id": uuid.uuid4().hex,
-                        "status": "error",
-                        "result": "",
-                        "error": str(exc),
-                        "selected": selected,
-                        "started_at": now_str,
-                        "finished_at": now_str,
-                    })
+            snapshot = st.session_state.get("index_snapshot") or {}
+            now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            job_id = uuid.uuid4().hex
+            _write_ai_job({
+                "id": job_id,
+                "status": "running",
+                "result": "",
+                "error": "",
+                "selected": selected,
+                "started_at": now_str,
+                "finished_at": "",
+            })
+            try:
+                from streamlit.runtime.scriptrunner import get_script_run_ctx
+                ctx = get_script_run_ctx()
+            except Exception:
+                ctx = None
+            _start_ai_job(job_id, api_key, selected, snapshot, dict(name_map), ctx)
+            st.rerun()
 
     job = _read_ai_job()
     status = job.get("status")
