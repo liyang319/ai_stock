@@ -13,7 +13,9 @@ import json
 import logging
 import os
 import re
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import akshare as ak
@@ -156,6 +158,9 @@ WATCHLIST_FILE = Path(
 )
 AI_CONFIG_FILE = Path(
     os.environ.get("AI_CONFIG_FILE", Path(__file__).with_name("ai_config.json"))
+)
+AI_JOB_FILE = Path(
+    os.environ.get("AI_JOB_FILE", Path(__file__).with_name("ai_job.json"))
 )
 
 
@@ -3359,6 +3364,91 @@ def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat") -> s
     return data["choices"][0]["message"]["content"]
 
 
+def _read_ai_job() -> dict:
+    try:
+        data = json.loads(AI_JOB_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_ai_job(job: dict) -> None:
+    try:
+        tmp = AI_JOB_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, AI_JOB_FILE)
+    except Exception:
+        pass
+
+
+def _start_ai_job(job_id: str, api_key: str, prompt: str) -> None:
+    """后台线程调用 DeepSeek，并把结果写入任务文件（不依赖页面/会话）。"""
+
+    def worker():
+        try:
+            result = _call_deepseek(api_key, prompt)
+            job = _read_ai_job()
+            if job.get("id") == job_id:
+                job.update({
+                    "status": "done",
+                    "result": result,
+                    "error": "",
+                    "finished_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                })
+                _write_ai_job(job)
+        except Exception as exc:
+            job = _read_ai_job()
+            if job.get("id") == job_id:
+                job.update({
+                    "status": "error",
+                    "error": str(exc),
+                    "finished_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                })
+                _write_ai_job(job)
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def _ai_job_running(job: dict) -> bool:
+    """判断后台分析任务是否仍在进行（超过 300 秒视为已中断）。"""
+    if job.get("status") != "running":
+        return False
+    try:
+        started = dt.datetime.strptime(job.get("started_at") or "", "%Y-%m-%d %H:%M:%S")
+        if (dt.datetime.now() - started).total_seconds() > 300:
+            return False
+    except Exception:
+        pass
+    return True
+
+
+@st.fragment(run_every=2)
+def _poll_ai_job() -> None:
+    """轮询后台分析任务：进行中则提示，完成后整页刷新以显示结果。"""
+    job = _read_ai_job()
+    if _ai_job_running(job):
+        codes = "、".join(job.get("selected") or [])
+        st.info(
+            f"AI 正在分析中…（{codes or '已选股票'}，开始于 {job.get('started_at', '')}）"
+            "，可切换页面，稍后回来查看结果。"
+        )
+    else:
+        st.rerun(scope="app")
+
+
+def _render_ai_result(job: dict) -> None:
+    st.subheader("分析结果")
+    selected = job.get("selected") or []
+    meta = []
+    if selected:
+        meta.append("股票：" + "、".join(selected))
+    if job.get("finished_at"):
+        meta.append("完成于 " + str(job["finished_at"]))
+    if meta:
+        st.caption("　·　".join(meta))
+    st.markdown(job.get("result") or "")
+
+
 def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
                       prev5_map, prev_day_map) -> str:
     """组织单只股票的分析素材（实时/量能/资金/技术与近5日走势）。"""
@@ -3586,14 +3676,18 @@ def page_ai() -> None:
             if st.checkbox(label, key=f"ai_pick_{code}"):
                 selected.append(code)
 
-    if st.button("AI分析", type="primary", key="ai_run_btn"):
+    job = _read_ai_job()
+    is_running = _ai_job_running(job)
+    if st.button("AI分析", type="primary", key="ai_run_btn", disabled=is_running):
         api_key = (api_key_input or st.session_state.get("deepseek_api_key") or "").strip()
         if not api_key:
             st.warning("请先填写并保存 DeepSeek API Key。")
         elif not selected:
             st.warning("请至少勾选一只股票。")
+        elif is_running:
+            st.warning("上一轮分析仍在进行中，请稍候。")
         else:
-            with st.spinner("AI 正在分析，请稍候..."):
+            with st.spinner("正在准备分析数据..."):
                 try:
                     snapshot = st.session_state.get("index_snapshot") or {}
                     if not snapshot:
@@ -3616,18 +3710,40 @@ def page_ai() -> None:
                         for c in selected
                     ]
                     prompt = _build_ai_prompt(market_text, stock_texts)
-                    st.session_state["ai_last_result"] = _call_deepseek(api_key, prompt)
-                    st.session_state.pop("ai_last_error", None)
+                    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    job_id = uuid.uuid4().hex
+                    _write_ai_job({
+                        "id": job_id,
+                        "status": "running",
+                        "result": "",
+                        "error": "",
+                        "selected": selected,
+                        "started_at": now_str,
+                        "finished_at": "",
+                    })
+                    _start_ai_job(job_id, api_key, prompt)
                 except Exception as exc:
-                    st.session_state["ai_last_error"] = str(exc)
+                    now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    _write_ai_job({
+                        "id": uuid.uuid4().hex,
+                        "status": "error",
+                        "result": "",
+                        "error": str(exc),
+                        "selected": selected,
+                        "started_at": now_str,
+                        "finished_at": now_str,
+                    })
 
-    err = st.session_state.pop("ai_last_error", None)
-    if err:
-        st.error(f"AI 分析失败：{err}")
-    result = st.session_state.get("ai_last_result")
-    if result:
-        st.subheader("分析结果")
-        st.markdown(result)
+    job = _read_ai_job()
+    status = job.get("status")
+    if status == "running" and _ai_job_running(job):
+        _poll_ai_job()
+    elif status == "running":
+        st.error("上一次分析超时或已中断，请重新点击「AI分析」。")
+    elif status == "error":
+        st.error(f"AI 分析失败：{job.get('error', '')}")
+    elif status == "done" and job.get("result"):
+        _render_ai_result(job)
 
 
 def page_help() -> None:
