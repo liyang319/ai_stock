@@ -32,6 +32,7 @@ import excel_log
 import paper_db
 import storage_backup
 import strategies
+import strategy_ai
 import strategy_bollinger
 import strategy_dual_ma
 import strategy_grid
@@ -81,7 +82,10 @@ STRATEGY_RUNNERS = {
     "多因子选股": strategy_multifactor.multifactor_signal,
     "趋势跟踪": strategy_trend.trend_signal,
     "配对交易": strategy_pairs.pairs_signal,
+    "AI建议": strategy_ai.ai_signal,
 }
+
+AI_STRATEGY_NAME = "AI建议"
 
 # (外盘代码, 名称关键字, 显示名称)
 COMMODITIES = [
@@ -1602,7 +1606,10 @@ def run_enabled_strategies(snapshot: dict) -> None:
         for code in codes:
             try:
                 daily = load_kline(code, "日K", "6个月")
-                action = signal_fn(daily)
+                if strategy == AI_STRATEGY_NAME:
+                    action = signal_fn(daily, code=code)
+                else:
+                    action = signal_fn(daily)
             except Exception:
                 continue
             if action is None or daily.empty:
@@ -1741,6 +1748,8 @@ def run_replay(target_date: dt.date) -> dict:
     chosen = set(selected_strategies())
     enabled = []
     for strategy, signal_fn in STRATEGY_RUNNERS.items():
+        if strategy == AI_STRATEGY_NAME:
+            continue  # 回放账本跳过 AI建议策略
         if strategy in chosen:
             enabled.append((strategy, signal_fn, strategies.STRATEGY_COLORS[strategy]))
     if not enabled:
@@ -1874,12 +1883,14 @@ def _replay_result_message(stats: dict, replay_date) -> str:
 
 def refresh_snapshots() -> None:
     """不可见的定时刷新：耗时请求与可见渲染分离，避免刷新时整块区域发白卡顿。"""
-    st.session_state["index_snapshot"] = collect_index_snapshot()
+    index_snapshot = collect_index_snapshot()
+    st.session_state["index_snapshot"] = index_snapshot
     params = st.session_state.get("panel_params")
     if params:
         snapshot = collect_watch_snapshot(*params)
         st.session_state["watch_snapshot"] = snapshot
         run_enabled_strategies(snapshot)
+        _maybe_request_ai_advice(snapshot, index_snapshot)
 
 
 def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
@@ -3337,31 +3348,35 @@ def page_paper() -> None:
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 
 
-def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat") -> str:
+def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat",
+                   system: str | None = None, json_mode: bool = False) -> str:
     """调用 DeepSeek Chat Completion 接口，返回分析文本。"""
     import requests
 
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": system or (
+                    "你是一名严谨、客观的A股行情分析助手，只依据给定数据进行分析，"
+                    "不臆造数据；结论需谨慎，并声明不构成投资建议。"
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.5,
+        "stream": False,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     resp = requests.post(
         DEEPSEEK_API_URL,
         headers={
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         },
-        json={
-            "model": model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        "你是一名严谨、客观的A股行情分析助手，只依据给定数据进行分析，"
-                        "不臆造数据；结论需谨慎，并声明不构成投资建议。"
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.5,
-            "stream": False,
-        },
+        json=payload,
         timeout=120,
     )
     if resp.status_code != 200:
@@ -3663,6 +3678,218 @@ def _build_ai_prompt(market_text: str, stock_texts: list[str]) -> str:
     )
 
 
+def _ai_settings() -> tuple[int, float]:
+    """读取 AI建议策略设置：请求间隔(分钟) 与 置信度阈值。"""
+    cfg = load_ai_config()
+    try:
+        interval = int(float(cfg.get("ai_interval_min", 30)))
+    except Exception:
+        interval = 30
+    interval = max(5, min(240, interval))
+    try:
+        confidence = float(cfg.get("ai_confidence", 0.6))
+    except Exception:
+        confidence = 0.6
+    confidence = min(max(confidence, 0.0), 1.0)
+    return interval, confidence
+
+
+def _read_ai_signals() -> dict:
+    try:
+        data = json.loads(strategy_ai.AI_SIGNALS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_ai_signals(data: dict) -> None:
+    try:
+        tmp = strategy_ai.AI_SIGNALS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, strategy_ai.AI_SIGNALS_FILE)
+    except Exception:
+        pass
+
+
+def _parse_ai_advice(text: str, codes: list[str]) -> dict:
+    """解析模型返回的 JSON 建议；只保留合法代码与合法 action。"""
+    s = (text or "").strip()
+    s = re.sub(r"^```(?:json)?\s*", "", s)
+    s = re.sub(r"\s*```$", "", s)
+    start, end = s.find("{"), s.rfind("}")
+    if start < 0 or end <= start:
+        return {}
+    try:
+        raw = json.loads(s[start:end + 1])
+    except Exception:
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for code in codes:
+        item = raw.get(code)
+        if not isinstance(item, dict):
+            continue
+        action = str(item.get("action", "")).strip()
+        if action.startswith("买"):
+            action = "买"
+        elif action.startswith("卖"):
+            action = "卖"
+        elif action in ("持有", "观望", "hold", "watch"):
+            action = "持有" if action in ("持有", "hold") else ("观望" if action == "watch" else action)
+        else:
+            continue
+        try:
+            conf = float(item.get("confidence", 0.0))
+        except Exception:
+            conf = 0.0
+        if conf > 1.0:
+            conf = conf / 100.0
+        conf = min(max(conf, 0.0), 1.0)
+        out[str(code)] = {
+            "action": action,
+            "confidence": round(conf, 3),
+            "reason": str(item.get("reason", ""))[:200],
+        }
+    return out
+
+
+def _build_ai_advice_prompt(market_text: str, stock_texts: list[str],
+                            codes: list[str]) -> str:
+    return (
+        "请基于以下A股行情数据，对每只自选股给出短期操作建议。\n"
+        "严格只输出一个 JSON 对象（不要任何解释或 markdown 代码块），格式：\n"
+        '{"股票代码": {"action": "买|卖|持有|观望", "confidence": 0.0到1.0的小数, '
+        '"reason": "简明理由"}}\n'
+        "必须覆盖这些代码：" + "、".join(codes) + "\n\n"
+        "【大盘与市场】\n" + market_text + "\n\n"
+        "【自选股数据】\n" + "\n\n".join(stock_texts)
+    )
+
+
+def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
+                         api_key: str | None = None) -> bool:
+    """后台请求 DeepSeek 生成自选股建议并写入 ai_signals.json。"""
+    if not api_key:
+        api_key = (
+            load_ai_config().get("deepseek_api_key")
+            or os.environ.get("DEEPSEEK_API_KEY", "")
+        )
+    api_key = str(api_key or "").strip()
+    if not api_key:
+        return False
+    lock = strategy_ai.AI_SIGNALS_FILE.with_suffix(".lock")
+
+    def worker():
+        if ctx is not None:
+            try:
+                from streamlit.runtime.scriptrunner import add_script_run_ctx
+                add_script_run_ctx(ctx=ctx)
+            except Exception:
+                pass
+        now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        date_str = dt.date.today().strftime("%Y-%m-%d")
+        try:
+            snap = snapshot or collect_index_snapshot()
+            spot = get_a_spot()
+            flow = get_fund_flow()
+            cap_map, main_map = get_tencent_metrics()
+            prev5_map, prev_day_map = {}, {}
+            for c in codes:
+                vols = _recent_prior_volumes(c, 5)
+                prev5_map[c] = sum(vols) / len(vols) if vols else None
+                prev_day_map[c] = vols[0] if vols else None
+            names = (
+                dict(zip(spot["代码"].astype(str), spot["名称"].astype(str)))
+                if not spot.empty else {}
+            )
+            market_text = _market_ai_context(snap)
+            stock_texts = [
+                _stock_ai_context(
+                    c, names.get(c, c), spot, flow,
+                    cap_map, main_map, prev5_map, prev_day_map,
+                )
+                for c in codes
+            ]
+            prompt = _build_ai_advice_prompt(market_text, stock_texts, codes)
+            text = _call_deepseek(
+                api_key, prompt, json_mode=True,
+                system="你是严谨的A股行情分析助手，只依据给定数据，严格按指定JSON格式输出，不臆造数据。",
+            )
+            advice = _parse_ai_advice(text, codes)
+            _write_ai_signals({
+                "generated_at": now_str,
+                "generated_ts": time.time(),
+                "date": date_str,
+                "advice": advice,
+                "error": "" if advice else "解析失败或无有效建议",
+            })
+        except Exception as exc:
+            _write_ai_signals({
+                "generated_at": now_str,
+                "generated_ts": time.time(),
+                "date": date_str,
+                "advice": {},
+                "error": str(exc),
+            })
+        finally:
+            try:
+                if lock.exists():
+                    lock.unlink()
+            except Exception:
+                pass
+
+    try:
+        lock.write_text(str(time.time()), encoding="utf-8")
+    except Exception:
+        pass
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def _maybe_request_ai_advice(watch_snapshot: dict, idx_snapshot: dict) -> None:
+    """仅交易时段 + 开启模拟交易 + 勾选AI建议 且到间隔时，后台请求 AI 建议。"""
+    if not is_trading_time():
+        return
+    if not st.session_state.get("sim_running"):
+        return
+    if AI_STRATEGY_NAME not in selected_strategies():
+        return
+    codes = list(st.session_state.get("watchlist", []))
+    if not codes:
+        return
+    api_key = (
+        st.session_state.get("deepseek_api_key")
+        or load_ai_config().get("deepseek_api_key")
+        or os.environ.get("DEEPSEEK_API_KEY", "")
+    )
+    api_key = str(api_key or "").strip()
+    if not api_key:
+        return
+    interval, _ = _ai_settings()
+    lock = strategy_ai.AI_SIGNALS_FILE.with_suffix(".lock")
+    try:
+        if lock.exists():
+            if time.time() - lock.stat().st_mtime < 240:
+                return  # 正在请求中
+            lock.unlink()  # 过期锁
+    except Exception:
+        pass
+    signals = _read_ai_signals()
+    try:
+        last_ts = float(signals.get("generated_ts") or 0)
+    except Exception:
+        last_ts = 0.0
+    if last_ts and (time.time() - last_ts) < interval * 60:
+        return
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        ctx = get_script_run_ctx()
+    except Exception:
+        ctx = None
+    _start_ai_advice_job(codes, idx_snapshot or {}, ctx, api_key=api_key)
+
+
 def page_ai() -> None:
     st.title("🤖 AI 分析")
     _bootstrap_state()
@@ -3689,6 +3916,35 @@ def page_ai() -> None:
                 st.success("API Key 已保存")
             except Exception as exc:
                 st.error(f"保存失败：{exc}")
+
+    with st.container(border=True):
+        st.subheader("AI建议策略设置")
+        saved_interval, saved_conf = _ai_settings()
+        c1, c2 = st.columns(2)
+        interval_val = c1.number_input(
+            "请求间隔（分钟）", min_value=5, max_value=240,
+            value=int(saved_interval), step=5, key="ai_interval_input",
+        )
+        conf_val = c2.number_input(
+            "置信度阈值（confidence）", min_value=0.0, max_value=1.0,
+            value=float(saved_conf), step=0.05, format="%.2f", key="ai_conf_input",
+        )
+        if st.button("保存 AI建议策略设置", key="save_ai_strategy_cfg"):
+            try:
+                save_ai_config({
+                    "ai_interval_min": int(interval_val),
+                    "ai_confidence": float(conf_val),
+                })
+                st.success(
+                    f"已保存：每 {int(interval_val)} 分钟请求一次，"
+                    f"置信度阈值 {float(conf_val):.2f}"
+                )
+            except Exception as exc:
+                st.error(f"保存失败：{exc}")
+        st.caption(
+            "「AI建议」策略仅在交易时段、开启模拟交易且勾选该策略时，按上述间隔请求 DeepSeek；"
+            "置信度低于阈值的买/卖建议不触发交易；回放账本跳过该策略。"
+        )
 
     st.divider()
     codes = list(st.session_state.get("watchlist", []))
@@ -3926,6 +4182,11 @@ def page_help() -> None:
 | 多因子选股 | 综合评分上穿 +0.05 | 下穿 −0.05 | 动量−2×波动率 |
 | 趋势跟踪 | 收盘上穿 60日均线 | 下穿 60日均线 | 长期趋势 |
 | 配对交易 | 60日 Z-Score 下穿 −2 | 上穿 +2 | 长周期偏离回归 |
+
+**AI建议（例外）**
+- 不基于K线交叉，而是由后台任务定期请求 DeepSeek 对自选股给出方向（买/卖/持有/观望 + 置信度）。
+- 仅交易时段、开启模拟交易且勾选「AI建议」时，按「请求间隔（默认30分钟）」请求；只有方向为买/卖且 `confidence ≥ 阈值（默认0.6）` 才触发交易；建议当日有效并在过期后失效。
+- 参数在「AI分析」页的「AI建议策略设置」里调整；**回放账本跳过该策略**（AI建议是当下生成的，无法用于历史回放）。
 """
         )
 

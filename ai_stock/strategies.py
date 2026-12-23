@@ -17,6 +17,7 @@ STRATEGY_COLORS = {
     "多因子选股": "#db2777",      # 玫红
     "趋势跟踪": "#65a30d",        # 黄绿
     "配对交易": "#475569",        # 石板灰
+    "AI建议": "#0ea5e9",          # 天蓝
 }
 
 STRATEGY_NAMES = list(STRATEGY_COLORS.keys())
