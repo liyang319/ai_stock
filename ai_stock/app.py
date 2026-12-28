@@ -893,6 +893,80 @@ def show_enlarged(code: str, name: str, chart_type: str,
 
 # ---------------------------------------------------------------- 页面
 
+def _index_daily_source(code: str):
+    """按展示代码返回 (kind, source_symbol)，用于弹窗取历史日K。"""
+    for idx_code, _label in INDEXES:
+        if code == idx_code:
+            return ("a_index", ("sz" if code.startswith("399") else "sh") + code)
+    for kind, symbol, disp_code, _label in GLOBAL_INDEXES:
+        if code == disp_code:
+            return ("us_index" if kind == "us" else "global_index", symbol)
+    for hk_code, _label in HK_INDEXES:
+        if code == hk_code:
+            return ("hk_index", hk_code)
+    for symbol, _kw, _label in COMMODITIES:
+        if code == symbol:
+            return ("commodity", symbol)
+    return None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def get_index_kline(kind: str, symbol: str, days: int = 240) -> pd.DataFrame:
+    """获取指数/物资历史日K，统一为 K线绘制所需的列。"""
+    try:
+        if kind == "a_index":
+            df = ak.stock_zh_index_daily(symbol=symbol)
+        elif kind == "us_index":
+            df = ak.index_us_stock_sina(symbol=symbol)
+        elif kind == "global_index":
+            df = ak.index_global_hist_sina(symbol=symbol)
+        elif kind == "hk_index":
+            df = ak.stock_hk_index_daily_sina(symbol=symbol)
+        elif kind == "commodity":
+            df = ak.futures_foreign_hist(symbol=symbol)
+        else:
+            return pd.DataFrame()
+    except Exception:
+        return pd.DataFrame()
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.rename(columns={
+        "date": "日期", "open": "开盘", "high": "最高", "low": "最低",
+        "close": "收盘", "volume": "成交量", "amount": "成交额",
+    }).copy()
+    if "日期" not in df.columns:
+        return pd.DataFrame()
+    df["日期"] = pd.to_datetime(df["日期"])
+    for col in ("开盘", "最高", "最低", "收盘"):
+        if col not in df.columns:
+            return pd.DataFrame()
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    if "成交量" not in df.columns:
+        df["成交量"] = 0.0
+    else:
+        df["成交量"] = pd.to_numeric(df["成交量"], errors="coerce").fillna(0.0)
+    if "成交额" not in df.columns:
+        df["成交额"] = 0.0
+    else:
+        df["成交额"] = pd.to_numeric(df["成交额"], errors="coerce").fillna(0.0)
+    df = df.dropna(subset=["开盘", "最高", "最低", "收盘"]).sort_values("日期")
+    if days:
+        df = df.tail(days)
+    return df[["日期", "开盘", "最高", "最低", "收盘", "成交量", "成交额"]]
+
+
+@st.dialog("K线图", width="large")
+def show_index_kline_dialog(kind: str, symbol: str, code: str, label: str) -> None:
+    st.markdown(f"#### {label}（{code}）")
+    with st.spinner("加载K线数据..."):
+        df = get_index_kline(kind, symbol)
+    if df is None or df.empty:
+        st.info("暂无该标的的日K数据。")
+        return
+    fig = make_kline_fig(df, f"{label} 日K", height=620, unit="日")
+    st.plotly_chart(fig, width="stretch", key=f"idx_kline_{code}")
+
+
 def render_index_cards(spot: pd.DataFrame, indexes, per_row: int = 5) -> None:
     items = list(indexes)
     for start in range(0, len(items), per_row):
@@ -903,23 +977,28 @@ def render_index_cards(spot: pd.DataFrame, indexes, per_row: int = 5) -> None:
             with col:
                 if row.empty:
                     col.markdown(f"**{label}**\n\n暂无数据")
-                    continue
-                r = row.iloc[0]
-                price = to_float(r.get("最新价"))
-                chg = to_float(r.get("涨跌额"))
-                pct = to_float(r.get("涨跌幅"))
-                color = color_of(chg)
-                price_txt = f"{price:,.2f}" if price is not None else "--"
-                chg_txt = f"{chg:+.2f}" if chg is not None else "--"
-                pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
-                col.markdown(
-                    f"""<div style="border:1px solid #e6e6e6;border-radius:12px;padding:12px 14px;background:#fff">
+                else:
+                    r = row.iloc[0]
+                    price = to_float(r.get("最新价"))
+                    chg = to_float(r.get("涨跌额"))
+                    pct = to_float(r.get("涨跌幅"))
+                    color = color_of(chg)
+                    price_txt = f"{price:,.2f}" if price is not None else "--"
+                    chg_txt = f"{chg:+.2f}" if chg is not None else "--"
+                    pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
+                    col.markdown(
+                        f"""<div style="border:1px solid #e6e6e6;border-radius:12px;padding:12px 14px;background:#fff">
 <div style="color:#555;font-size:0.92rem">{label} <span style="color:#999">{code}</span></div>
 <div style="color:{color};font-size:1.55rem;font-weight:700;line-height:1.4">{price_txt}</div>
 <div style="color:{color};font-size:0.92rem">{chg_txt}　{pct_txt}</div>
 </div>""",
-                    unsafe_allow_html=True,
-                )
+                        unsafe_allow_html=True,
+                    )
+                source = _index_daily_source(code)
+                if source:
+                    kind, symbol = source
+                    if col.button("查看K线", key=f"idx_k_{code}", width="stretch"):
+                        show_index_kline_dialog(kind, symbol, code, label)
 
 
 def ma_legend_html(unit: str) -> str:
