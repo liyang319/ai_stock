@@ -955,16 +955,71 @@ def get_index_kline(kind: str, symbol: str, days: int = 240) -> pd.DataFrame:
     return df[["日期", "开盘", "最高", "最低", "收盘", "成交量", "成交额"]]
 
 
+try:
+    from streamlit.runtime.scriptrunner_utils.script_run_context import (
+        ThreadState as _ThreadState,
+    )
+except Exception:  # pragma: no cover - Streamlit 内部 API 变化时降级
+    _ThreadState = None
+
+
+def _open_index_kline(kind: str, symbol: str, code: str, label: str) -> None:
+    """点击卡片：在当前 fragment 内直接打开弹窗。
+
+    用 ThreadState.scoped(fragment_id=None) 临时去掉 fragment 标签，避免弹窗消息
+    被当作 fragment 内部更新而延迟/丢失；因此点击后弹窗立即出现（先显示加载中）。
+    """
+    if _ThreadState is not None:
+        with _ThreadState.scoped(fragment_id=None):
+            show_index_kline_dialog(kind, symbol, code, label)
+    else:
+        show_index_kline_dialog(kind, symbol, code, label)
+
+
 @st.dialog("K线图", width="large")
 def show_index_kline_dialog(kind: str, symbol: str, code: str, label: str) -> None:
     st.markdown(f"#### {label}（{code}）")
-    with st.spinner("加载K线数据..."):
-        df = get_index_kline(kind, symbol)
+    status_box = st.empty()
+    status_box.info("⏳ 数据加载中，请稍候…")
+    df = get_index_kline(kind, symbol)
+    status_box.empty()
     if df is None or df.empty:
         st.info("暂无该标的的日K数据。")
         return
     fig = make_kline_fig(df, f"{label} 日K", height=620, unit="日")
     st.plotly_chart(fig, width="stretch", key=f"idx_kline_{code}")
+
+
+def _index_card_css() -> str:
+    """让卡片整体可点击：用 CSS Grid 把透明按钮与卡片叠在同一格、完全等尺寸。"""
+    codes = (
+        [c for c, _ in INDEXES]
+        + [d for _, _, d, _ in GLOBAL_INDEXES]
+        + [c for c, _ in HK_INDEXES]
+        + [s for s, _, _ in COMMODITIES]
+    )
+    parts = ["<style>"]
+    for c in codes:
+        k = f".st-key-idx_card_{c}"
+        parts.append(
+            f"{k}{{position:relative;display:grid !important;grid-template-columns:1fr;"
+            "gap:0 !important;align-items:stretch !important;cursor:pointer;}"
+            f"{k} > *{{grid-area:1/1;}}"
+            f"{k} [data-testid='stMarkdownContainer']{{margin-bottom:0 !important;}}"
+            f"{k} div[data-testid='stElementContainer']:has(button)"
+            "{z-index:20;width:100% !important;margin:0 !important;padding:0 !important;}"
+            f"{k} div[data-testid='stElementContainer']:has(button) .stButton"
+            "{width:100% !important;height:100% !important;}"
+            f"{k} div[data-testid='stElementContainer']:has(button) button"
+            "{width:100% !important;height:100% !important;min-height:0 !important;"
+            "opacity:0 !important;padding:0 !important;margin:0 !important;"
+            "border:none !important;background:transparent !important;cursor:pointer;}"
+            f"{k}:hover [data-testid='stMarkdownContainer'] > div"
+            "{border-color:#3b82f6 !important;"
+            "box-shadow:0 0 0 2px rgba(59,130,246,.35) !important;}"
+        )
+    parts.append("</style>")
+    return "".join(parts)
 
 
 def render_index_cards(spot: pd.DataFrame, indexes, per_row: int = 5) -> None:
@@ -975,30 +1030,31 @@ def render_index_cards(spot: pd.DataFrame, indexes, per_row: int = 5) -> None:
         for col, (code, label) in zip(cols, chunk):
             row = spot[spot["代码"] == code]
             with col:
-                if row.empty:
-                    col.markdown(f"**{label}**\n\n暂无数据")
-                else:
-                    r = row.iloc[0]
-                    price = to_float(r.get("最新价"))
-                    chg = to_float(r.get("涨跌额"))
-                    pct = to_float(r.get("涨跌幅"))
-                    color = color_of(chg)
-                    price_txt = f"{price:,.2f}" if price is not None else "--"
-                    chg_txt = f"{chg:+.2f}" if chg is not None else "--"
-                    pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
-                    col.markdown(
-                        f"""<div style="border:1px solid #e6e6e6;border-radius:12px;padding:12px 14px;background:#fff">
+                with st.container(key=f"idx_card_{code}"):
+                    if row.empty:
+                        st.markdown(f"**{label}**\n\n暂无数据")
+                    else:
+                        r = row.iloc[0]
+                        price = to_float(r.get("最新价"))
+                        chg = to_float(r.get("涨跌额"))
+                        pct = to_float(r.get("涨跌幅"))
+                        color = color_of(chg)
+                        price_txt = f"{price:,.2f}" if price is not None else "--"
+                        chg_txt = f"{chg:+.2f}" if chg is not None else "--"
+                        pct_txt = f"{pct:+.2f}%" if pct is not None else "--"
+                        st.markdown(
+                            f"""<div style="border:1px solid #e6e6e6;border-radius:12px;padding:12px 14px;background:#fff">
 <div style="color:#555;font-size:0.92rem">{label} <span style="color:#999">{code}</span></div>
 <div style="color:{color};font-size:1.55rem;font-weight:700;line-height:1.4">{price_txt}</div>
 <div style="color:{color};font-size:0.92rem">{chg_txt}　{pct_txt}</div>
 </div>""",
-                        unsafe_allow_html=True,
-                    )
-                source = _index_daily_source(code)
-                if source:
-                    kind, symbol = source
-                    if col.button("查看K线", key=f"idx_k_{code}", width="stretch"):
-                        show_index_kline_dialog(kind, symbol, code, label)
+                            unsafe_allow_html=True,
+                        )
+                    source = _index_daily_source(code)
+                    if source:
+                        kind, symbol = source
+                        if st.button(f"{label} K线", key=f"idx_k_{code}", width="stretch"):
+                            _open_index_kline(kind, symbol, code, label)
 
 
 def ma_legend_html(unit: str) -> str:
@@ -2196,6 +2252,7 @@ def _render_sector_rank(df: pd.DataFrame) -> None:
 
 
 def render_index_panel() -> None:
+    st.markdown(_index_card_css(), unsafe_allow_html=True)
     snapshot = st.session_state.get("index_snapshot", {})
     updated = snapshot.get("updated")
     stamp = f"{updated:%H:%M:%S}" if updated else "--"
