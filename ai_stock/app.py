@@ -1003,9 +1003,12 @@ def _index_card_css() -> str:
         k = f".st-key-idx_card_{c}"
         parts.append(
             f"{k}{{position:relative;display:grid !important;grid-template-columns:1fr;"
-            "gap:0 !important;align-items:stretch !important;cursor:pointer;}"
+            "gap:0 !important;align-items:stretch !important;cursor:pointer;"
+            "transition:transform .08s ease;}"
             f"{k} > *{{grid-area:1/1;}}"
             f"{k} [data-testid='stMarkdownContainer']{{margin-bottom:0 !important;}}"
+            f"{k} [data-testid='stMarkdownContainer'] > div"
+            "{transition:border-color .15s ease,box-shadow .15s ease,background .15s ease;}"
             f"{k} div[data-testid='stElementContainer']:has(button)"
             "{z-index:20;width:100% !important;margin:0 !important;padding:0 !important;}"
             f"{k} div[data-testid='stElementContainer']:has(button) .stButton"
@@ -1017,6 +1020,11 @@ def _index_card_css() -> str:
             f"{k}:hover [data-testid='stMarkdownContainer'] > div"
             "{border-color:#3b82f6 !important;"
             "box-shadow:0 0 0 2px rgba(59,130,246,.35) !important;}"
+            f"{k}:active, {k}:has(button:active){{transform:scale(0.97);}}"
+            f"{k}:active [data-testid='stMarkdownContainer'] > div, "
+            f"{k}:has(button:active) [data-testid='stMarkdownContainer'] > div"
+            "{border-color:#2563eb !important;background:#eff6ff !important;"
+            "box-shadow:0 0 0 3px rgba(37,99,235,.55) !important;}"
         )
     parts.append("</style>")
     return "".join(parts)
