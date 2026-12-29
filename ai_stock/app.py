@@ -167,6 +167,11 @@ AI_CONFIG_FILE = Path(
 AI_JOB_FILE = Path(
     os.environ.get("AI_JOB_FILE", Path(__file__).with_name("ai_job.json"))
 )
+AI_HISTORY_FILE = Path(
+    os.environ.get(
+        "AI_SIGNALS_HISTORY_FILE", Path(__file__).with_name("ai_signals_history.jsonl")
+    )
+)
 
 
 def normalize_code(raw: str) -> str:
@@ -2206,6 +2211,10 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
         + "".join(amount_parts) + "</div>"
     )
 
+    sent = _sentiment_score(
+        breadth, market_amount_vs_ma5, market_amount_vs_ma20,
+        limit_stats, main_flow, market_amount,
+    )
     limit_html = ""
     if limit_stats:
         br = limit_stats.get("broken_rate")
@@ -2237,6 +2246,9 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
 <div style="width:{down_w:.1f}%;background:{DOWN_COLOR}"></div>
 </div>
 <span style="color:#999;font-size:0.78rem;white-space:nowrap">共 {total:,} 只</span>
+<span style="color:#555;font-size:0.82rem;white-space:nowrap">情绪分
+<span style="color:{sent['color']};font-weight:700">{sent['score']}/100</span>
+<span style="color:#999">（{sent['label']}）</span></span>
 </div>
 {limit_html}
 {flow_html}
@@ -4103,6 +4115,66 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
     return "\n".join(lines)
 
 
+def _sentiment_score(breadth, amount_vs_ma5, amount_vs_ma20, limit_stats,
+                     main_flow, market_amount) -> dict:
+    """市场情绪综合分（0~100）：涨跌家数40 + 涨跌停30 + 成交额20 + 主力资金10。"""
+    parts = []
+    score = 0.0
+
+    b = breadth or {}
+    up = b.get("up") or 0
+    down = b.get("down") or 0
+    flat = b.get("flat") or 0
+    total = b.get("total") or (up + down + flat) or 0
+    breadth_score = (up / total * 40) if total > 0 else 20.0
+    parts.append(f"涨跌家数 {breadth_score:.0f}/40")
+    score += breadth_score
+
+    ls = limit_stats or {}
+    lu = ls.get("limit_up") or 0
+    ld = ls.get("limit_down") or 0
+    br = ls.get("broken_rate")
+    lim_score = 15.0 + 0.6 * (lu - ld) - (br if br is not None else 20.0) * 0.35
+    lim_score = max(0.0, min(30.0, lim_score))
+    parts.append(f"涨跌停 {lim_score:.0f}/30")
+    score += lim_score
+
+    amt_pct = amount_vs_ma5 if amount_vs_ma5 is not None else amount_vs_ma20
+    if amt_pct is not None:
+        amt_score = max(0.0, min(20.0, 10.0 + float(amt_pct) * 0.8))
+    else:
+        amt_score = 10.0
+    parts.append(f"成交额 {amt_score:.0f}/20")
+    score += amt_score
+
+    flow_score = 5.0
+    if main_flow and market_amount:
+        main_val = main_flow.get("主力")
+        if main_val is not None:
+            ratio = float(main_val) / float(market_amount) * 100
+            flow_score = max(0.0, min(10.0, 5.0 + ratio * 8))
+    parts.append(f"主力资金 {flow_score:.0f}/10")
+    score += flow_score
+
+    total_score = int(round(score))
+    if total_score >= 75:
+        label, color = "情绪高涨", UP_COLOR
+    elif total_score >= 60:
+        label, color = "偏乐观", UP_COLOR
+    elif total_score >= 40:
+        label, color = "中性", FLAT_COLOR
+    elif total_score >= 25:
+        label, color = "偏谨慎", DOWN_COLOR
+    else:
+        label, color = "情绪低迷", DOWN_COLOR
+    return {
+        "score": total_score,
+        "label": label,
+        "color": color,
+        "detail": "、".join(parts),
+    }
+
+
 def _market_ai_context(snapshot: dict) -> str:
     """组织大盘与市场环境素材。"""
     lines = []
@@ -4213,6 +4285,20 @@ def _market_ai_context(snapshot: dict) -> str:
                     net_txt = f"{float(net):+.1f}亿" if pd.notna(net) else "--"
                     pieces.append(f"{r['板块']}({r['涨跌幅']:+.2f}%,{net_txt})")
                 lines.append("科技主要板块：" + "、".join(pieces))
+    try:
+        sent = _sentiment_score(
+            snapshot.get("breadth"),
+            snapshot.get("market_amount_vs_ma5"),
+            snapshot.get("market_amount_vs_ma20"),
+            snapshot.get("limit_stats"),
+            snapshot.get("main_flow"),
+            snapshot.get("market_amount"),
+        )
+        lines.append(
+            f"市场情绪综合分：{sent['score']}/100（{sent['label']}；{sent['detail']}）"
+        )
+    except Exception:
+        pass
     return "\n".join(lines)
 
 
@@ -4416,6 +4502,35 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 system="你是严谨的A股行情分析助手，只依据给定数据，严格按指定JSON格式输出，不臆造数据。",
             )
             advice = _parse_ai_advice(text, codes)
+            try:
+                price_map = {}
+                if not spot.empty and "最新价" in spot.columns:
+                    for ck, pv in zip(
+                        spot["代码"].astype(str),
+                        pd.to_numeric(spot["最新价"], errors="coerce"),
+                    ):
+                        if pd.notna(pv) and pv > 0:
+                            price_map[str(ck)] = float(pv)
+                hist_records = []
+                for code_key, item in (advice or {}).items():
+                    if not isinstance(item, dict):
+                        continue
+                    act = item.get("action")
+                    if act not in ("买", "卖", "持有", "观望"):
+                        continue
+                    hist_records.append({
+                        "ts": time.time(),
+                        "datetime": now_str,
+                        "date": date_str,
+                        "code": str(code_key),
+                        "action": act,
+                        "confidence": item.get("confidence"),
+                        "reason": item.get("reason", ""),
+                        "price": price_map.get(str(code_key)),
+                    })
+                _append_advice_history(hist_records)
+            except Exception:
+                pass
             _write_ai_signals({
                 "generated_at": now_str,
                 "generated_ts": time.time(),
@@ -4445,6 +4560,204 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
         pass
     threading.Thread(target=worker, daemon=True).start()
     return True
+
+
+def _append_advice_history(records: list[dict]) -> None:
+    if not records:
+        return
+    try:
+        AI_HISTORY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with AI_HISTORY_FILE.open("a", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _load_advice_history() -> list[dict]:
+    try:
+        if not AI_HISTORY_FILE.exists():
+            return []
+        out = []
+        for line in AI_HISTORY_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+        return out
+    except Exception:
+        return []
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _compute_advice_hit_stats():
+    """统计已落盘 AI 建议的 T+1/T+5/T+20 命中率与相对沪深300方向超额。"""
+    import bisect
+
+    hist = _load_advice_history()
+    if not hist:
+        return None
+    by_code = {}
+    for r in hist[-1000:]:
+        act = r.get("action")
+        if act not in ("买", "卖"):
+            continue
+        code = str(r.get("code") or "").strip()
+        if not code:
+            continue
+        by_code.setdefault(code, []).append(r)
+    if not by_code:
+        return None
+
+    bench_dates, bench_closes = [], []
+    try:
+        bench = get_index_kline("a_index", "sh000300")
+        if bench is not None and not bench.empty and "收盘" in bench.columns:
+            bdf = bench.sort_values("日期")
+            bench_dates = list(pd.to_datetime(bdf["日期"]).dt.date)
+            bench_closes = list(pd.to_numeric(bdf["收盘"], errors="coerce"))
+    except Exception:
+        pass
+
+    def _bench_close(target_date):
+        if not bench_dates:
+            return None
+        pos = bisect.bisect_right(bench_dates, target_date) - 1
+        if pos < 0:
+            return None
+        val = bench_closes[pos]
+        return float(val) if pd.notna(val) else None
+
+    horizons = (1, 5, 20)
+    agg = {
+        h: {"total": 0, "hit": 0, "ret_sum": 0.0, "ex_sum": 0.0, "ex_n": 0}
+        for h in horizons
+    }
+    today = dt.date.today()
+    start = (today - dt.timedelta(days=400)).strftime("%Y%m%d")
+    end = today.strftime("%Y%m%d")
+    for code, recs in by_code.items():
+        try:
+            daily = get_kline(code, "daily", start, end)
+        except Exception:
+            continue
+        if daily is None or daily.empty:
+            continue
+        try:
+            daily = daily.sort_values("日期").reset_index(drop=True)
+            dates = list(pd.to_datetime(daily["日期"]).dt.date)
+            closes = list(pd.to_numeric(daily["收盘"], errors="coerce"))
+        except Exception:
+            continue
+        for r in recs:
+            dstr = str(r.get("date") or r.get("datetime") or "")[:10]
+            try:
+                rec_date = dt.datetime.strptime(dstr, "%Y-%m-%d").date()
+            except Exception:
+                continue
+            idx = bisect.bisect_right(dates, rec_date) - 1
+            if idx < 0:
+                continue
+            try:
+                base_price = float(r.get("price") or closes[idx])
+            except Exception:
+                continue
+            if not base_price or base_price <= 0:
+                continue
+            action = r.get("action")
+            b_base = _bench_close(rec_date)
+            for h in horizons:
+                tgt = idx + h
+                if tgt >= len(dates):
+                    continue
+                fut = closes[tgt]
+                if fut is None or pd.isna(fut):
+                    continue
+                ret = (float(fut) / base_price - 1) * 100
+                hit = (ret > 0) if action == "买" else (ret < 0)
+                a = agg[h]
+                a["total"] += 1
+                if hit:
+                    a["hit"] += 1
+                a["ret_sum"] += ret
+                if b_base:
+                    b_fut = _bench_close(dates[tgt])
+                    if b_fut:
+                        bench_ret = (b_fut / b_base - 1) * 100
+                        excess = (ret - bench_ret) if action == "买" else (bench_ret - ret)
+                        a["ex_sum"] += excess
+                        a["ex_n"] += 1
+    out = {"records": sum(len(v) for v in by_code.values()), "horizons": {}}
+    for h in horizons:
+        a = agg[h]
+        if a["total"] <= 0:
+            continue
+        out["horizons"][h] = {
+            "total": a["total"], "hit": a["hit"],
+            "hit_rate": a["hit"] / a["total"] * 100,
+            "avg_ret": a["ret_sum"] / a["total"],
+            "avg_excess": (a["ex_sum"] / a["ex_n"]) if a["ex_n"] else None,
+        }
+    return out if out["horizons"] else None
+
+
+_CRITICAL_FLASH_KEYWORDS = (
+    "重大", "突发", "紧急", "立案", "处罚", "停牌", "复牌", "重组", "并购",
+    "业绩预告", "预增", "预亏", "回购", "减持", "增持", "制裁", "关税",
+    "战争", "冲突", "袭击", "降息", "降准", "加息", "退市", "风险提示",
+)
+_AI_EVENT_CHECK_INTERVAL = 60
+_AI_EVENT_COOLDOWN = 600
+
+
+def _detect_advice_event(codes: list[str]) -> bool:
+    """检测自选股的「新」重大公告或关键快讯；首次运行只建基线不触发。"""
+    try:
+        now = time.time()
+        last_check = float(st.session_state.get("ai_event_check_ts", 0) or 0)
+        if now - last_check < _AI_EVENT_CHECK_INTERVAL:
+            return False
+        st.session_state["ai_event_check_ts"] = now
+        seen_raw = st.session_state.get("ai_event_seen")
+        first_run = seen_raw is None
+        seen = seen_raw if isinstance(seen_raw, set) else set()
+        new_event = False
+        try:
+            flashes = news_context.get_global_flashes(limit=10, hours=12)
+        except Exception:
+            flashes = []
+        for f in flashes or []:
+            key = "F|" + str(f.get("time", "")) + "|" + str(f.get("title", ""))[:30]
+            if key in seen:
+                continue
+            seen.add(key)
+            if not first_run:
+                txt = str(f.get("title", "")) + " " + str(f.get("summary", ""))
+                if any(k in txt for k in _CRITICAL_FLASH_KEYWORDS):
+                    new_event = True
+        try:
+            for code in codes:
+                for a in news_context.get_announcements(code, days=1, limit=8):
+                    key = (
+                        "A|" + str(code) + "|" + str(a.get("date", ""))
+                        + "|" + str(a.get("title", ""))[:30]
+                    )
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if not first_run:
+                        new_event = True
+        except Exception:
+            pass
+        st.session_state["ai_event_seen"] = seen
+        return new_event
+    except Exception:
+        return False
 
 
 def _maybe_request_ai_advice(watch_snapshot: dict, idx_snapshot: dict) -> None:
@@ -4480,7 +4793,19 @@ def _maybe_request_ai_advice(watch_snapshot: dict, idx_snapshot: dict) -> None:
         last_ts = float(signals.get("generated_ts") or 0)
     except Exception:
         last_ts = 0.0
-    if last_ts and (time.time() - last_ts) < interval * 60:
+    now_ts = time.time()
+    interval_due = (not last_ts) or ((now_ts - last_ts) >= interval * 60)
+    event_due = False
+    if not interval_due and _ai_use_news():
+        try:
+            if _detect_advice_event(codes):
+                last_event = float(st.session_state.get("ai_event_last_ts", 0) or 0)
+                if now_ts - last_event >= _AI_EVENT_COOLDOWN:
+                    st.session_state["ai_event_last_ts"] = now_ts
+                    event_due = True
+        except Exception:
+            event_due = False
+    if not interval_due and not event_due:
         return
     try:
         from streamlit.runtime.scriptrunner import get_script_run_ctx
@@ -4560,8 +4885,36 @@ def page_ai() -> None:
                 st.error(f"保存失败：{exc}")
         st.caption(
             "「AI建议」策略仅在交易时段、开启模拟交易且勾选该策略时，按上述间隔（默认60分钟）"
-            "请求 DeepSeek；置信度低于阈值的买/卖建议不触发交易；回放账本跳过该策略。"
+            "请求 DeepSeek；勾选资讯时若出现新的重大公告/关键快讯会立即触发一次（10分钟冷却）；"
+            "置信度低于阈值的买/卖建议不触发交易；回放账本跳过该策略。"
         )
+
+    try:
+        advice_stats = _compute_advice_hit_stats()
+    except Exception:
+        advice_stats = None
+    if advice_stats:
+        with st.container(border=True):
+            st.subheader("AI建议命中率统计")
+            st.caption(
+                f"基于已落盘可操作建议（买/卖）共 {advice_stats['records']} 条；"
+                "命中=买后上涨 / 卖后下跌；超额为按方向相对沪深300；T+N 尚需后续交易日才计入。"
+            )
+            stat_cols = st.columns(3)
+            for col, h in zip(stat_cols, (1, 5, 20)):
+                d = advice_stats["horizons"].get(h)
+                if d:
+                    col.metric(
+                        f"T+{h} 命中率", f"{d['hit_rate']:.1f}%",
+                        f"{d['hit']}/{d['total']}",
+                    )
+                    ex = d.get("avg_excess")
+                    ex_txt = f"{ex:+.2f}%" if ex is not None else "--"
+                    col.caption(
+                        f"平均涨跌 {d['avg_ret']:+.2f}% · 平均方向超额 {ex_txt}"
+                    )
+                else:
+                    col.metric(f"T+{h} 命中率", "--", "暂无样本")
 
     st.divider()
     codes = list(st.session_state.get("watchlist", []))
