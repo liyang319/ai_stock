@@ -4160,6 +4160,92 @@ def page_ai() -> None:
         _render_ai_result(job)
 
 
+def page_trends() -> None:
+    """市场走势：所有指数与主要物资的日K线卡片；进入本页才加载数据。"""
+    st.title("📈 市场走势")
+    st.caption("全部指数与主要物资的日 K 线（仅进入本页时加载，数据缓存 300 秒）。")
+
+    items: list[tuple[str, str]] = []
+    for code, label in INDEXES:
+        items.append((code, label))
+    for _kind, _symbol, code, label in GLOBAL_INDEXES:
+        items.append((code, label))
+    for code, label in HK_INDEXES:
+        items.append((code, label))
+    for symbol, _kw, label in COMMODITIES:
+        items.append((symbol, label))
+
+    # 阶段一：先把所有卡片与“数据加载中”占位渲染出来
+    per_row = 3
+    slots = []
+    for start in range(0, len(items), per_row):
+        chunk = items[start:start + per_row]
+        cols = st.columns(len(chunk))
+        for col, (code, label) in zip(cols, chunk):
+            source = _index_daily_source(code)
+            with col:
+                with st.container(border=True, key=f"trend_card_{code}"):
+                    st.markdown(
+                        f"**{label}**　<span style='color:#999'>{code}</span>",
+                        unsafe_allow_html=True,
+                    )
+                    slot = st.empty()
+                    slot.info("⏳ 数据加载中，请稍候…")
+                    slots.append((code, label, source, slot))
+
+    if not slots:
+        return
+
+    # 阶段二：并发取数，每完成一个就填充对应卡片（未完成的继续显示“数据加载中”）
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    try:
+        from streamlit.runtime.scriptrunner import (
+            add_script_run_ctx, get_script_run_ctx,
+        )
+        ctx = get_script_run_ctx()
+    except Exception:
+        ctx = None
+
+    def _fetch(source):
+        if ctx is not None:
+            try:
+                add_script_run_ctx(ctx=ctx)
+            except Exception:
+                pass
+        kind, symbol = source
+        return get_index_kline(kind, symbol)
+
+    slot_map = {code: (label, source, slot) for code, label, source, slot in slots}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fut_map = {}
+        for code, label, source, slot in slots:
+            if not source:
+                slot.warning("暂无该标的的K线数据源")
+                continue
+            fut_map[pool.submit(_fetch, source)] = code
+        for fut in as_completed(fut_map):
+            code = fut_map[fut]
+            label, source, slot = slot_map[code]
+            try:
+                df = fut.result()
+            except Exception as exc:
+                slot.empty()
+                slot.warning(f"加载失败：{exc}")
+                continue
+            slot.empty()
+            if df is None or df.empty:
+                slot.info("暂无该标的的日K数据。")
+                continue
+            fig = make_kline_fig(df, height=280, compact=True, unit="日")
+            with slot.container():
+                st.plotly_chart(
+                    fig, width="stretch", key=f"trend_chart_{code}",
+                    config={"displayModeBar": False},
+                )
+                st.markdown(ma_legend_html("日"), unsafe_allow_html=True)
+
+
 def page_help() -> None:
     st.markdown(
         """<style>
@@ -4338,6 +4424,7 @@ def page_help() -> None:
 if __name__ == "__main__":
     navigation = st.navigation([
         st.Page(page_market, title="股市行情", icon=":material/candlestick_chart:", default=True),
+        st.Page(page_trends, title="市场走势", icon=":material/show_chart:"),
         st.Page(page_paper, title="模拟盘", icon=":material/account_balance_wallet:"),
         st.Page(page_ai, title="AI分析", icon=":material/smart_toy:"),
         st.Page(page_help, title="帮助", icon=":material/help_outline:"),
