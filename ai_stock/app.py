@@ -4165,33 +4165,44 @@ def page_trends() -> None:
     st.title("📈 市场走势")
     st.caption("全部指数与主要物资的日 K 线（仅进入本页时加载，数据缓存 300 秒）。")
 
-    items: list[tuple[str, str]] = []
-    for code, label in INDEXES:
-        items.append((code, label))
-    for _kind, _symbol, code, label in GLOBAL_INDEXES:
-        items.append((code, label))
-    for code, label in HK_INDEXES:
-        items.append((code, label))
-    for symbol, _kw, label in COMMODITIES:
-        items.append((symbol, label))
+    sections = [
+        ("A股主要指数", "#e5333c", list(INDEXES)),
+        ("全球指数", "#2563eb",
+         [(code, label) for _kind, _symbol, code, label in GLOBAL_INDEXES]),
+        ("港股指数", "#f59e0b", list(HK_INDEXES)),
+        ("主要物资", "#b45309",
+         [(symbol, label) for symbol, _kw, label in COMMODITIES]),
+    ]
 
-    # 阶段一：先把所有卡片与“数据加载中”占位渲染出来
+    # 阶段一：先把所有卡片与“数据加载中”占位渲染出来（按分类分段、各自换行）
     per_row = 3
     slots = []
-    for start in range(0, len(items), per_row):
-        chunk = items[start:start + per_row]
-        cols = st.columns(len(chunk))
-        for col, (code, label) in zip(cols, chunk):
-            source = _index_daily_source(code)
-            with col:
-                with st.container(border=True, key=f"trend_card_{code}"):
-                    st.markdown(
-                        f"**{label}**　<span style='color:#999'>{code}</span>",
-                        unsafe_allow_html=True,
-                    )
-                    slot = st.empty()
-                    slot.info("⏳ 数据加载中，请稍候…")
-                    slots.append((code, label, source, slot))
+    for sec_title, sec_color, sec_items in sections:
+        if not sec_items:
+            continue
+        st.markdown(
+            "<div style='display:flex;align-items:center;gap:8px;"
+            "margin:20px 0 8px;padding-bottom:6px;border-bottom:1px solid #eee'>"
+            f"<span style='display:inline-block;width:4px;height:18px;"
+            f"border-radius:2px;background:{sec_color}'></span>"
+            f"<span style='font-weight:700;font-size:1.05rem;color:#222'>{sec_title}</span>"
+            f"<span style='color:#999;font-size:0.8rem'>{len(sec_items)} 项</span></div>",
+            unsafe_allow_html=True,
+        )
+        for start in range(0, len(sec_items), per_row):
+            chunk = sec_items[start:start + per_row]
+            cols = st.columns(len(chunk))
+            for col, (code, label) in zip(cols, chunk):
+                source = _index_daily_source(code)
+                with col:
+                    with st.container(border=True, key=f"trend_card_{code}"):
+                        st.markdown(
+                            f"**{label}**　<span style='color:#999'>{code}</span>",
+                            unsafe_allow_html=True,
+                        )
+                        slot = st.empty()
+                        slot.info("⏳ 数据加载中，请稍候…")
+                        slots.append((code, label, source, slot))
 
     if not slots:
         return
