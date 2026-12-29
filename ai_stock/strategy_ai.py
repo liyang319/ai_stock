@@ -36,9 +36,9 @@ def _confidence_threshold() -> float:
 
 def _interval_minutes() -> int:
     try:
-        value = int(float(_config_value("ai_interval_min", 30)))
+        value = int(float(_config_value("ai_interval_min", 60)))
     except Exception:
-        value = 30
+        value = 60
     return max(5, min(240, value))
 
 

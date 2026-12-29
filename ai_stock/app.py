@@ -29,6 +29,7 @@ from streamlit_sortables import sort_items
 
 import db_log
 import excel_log
+import news_context
 import paper_db
 import storage_backup
 import strategies
@@ -3578,6 +3579,18 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 )
                 for c in selected
             ]
+            if _ai_use_news():
+                try:
+                    market_text = (
+                        market_text + "\n\n" + news_context.build_global_flash_text()
+                    )
+                    stock_texts = [
+                        news_context.build_stock_news_text(c, name_map.get(c, c))
+                        + "\n\n" + txt
+                        for c, txt in zip(selected, stock_texts)
+                    ]
+                except Exception:
+                    pass  # 资讯失败不影响原有分析
             prompt = _build_ai_prompt(market_text, stock_texts)
             result = _call_deepseek(api_key, prompt)
             job = _read_ai_job()
@@ -3816,7 +3829,9 @@ def _build_ai_prompt(market_text: str, stock_texts: list[str]) -> str:
         "再列 2-3 条依据（技术面、量能、资金面）。\n"
         "2. 指出关键支撑/压力或风险点。\n"
         "3. 结合大盘与板块环境综合判断。\n"
-        "4. 最后声明：仅供参考，不构成投资建议。\n\n"
+        "4. 如提供了【个股/行业新闻】【宏观与突发事件快讯】，请结合其分析并标注日期/来源，"
+        "严格区分确定事实与传闻，不得编造未提供的信息。\n"
+        "5. 最后声明：仅供参考，不构成投资建议。\n\n"
         "【大盘与市场】\n" + market_text + "\n\n"
         "【自选股数据】\n" + "\n\n".join(stock_texts)
     )
@@ -3826,9 +3841,9 @@ def _ai_settings() -> tuple[int, float]:
     """读取 AI建议策略设置：请求间隔(分钟) 与 置信度阈值。"""
     cfg = load_ai_config()
     try:
-        interval = int(float(cfg.get("ai_interval_min", 30)))
+        interval = int(float(cfg.get("ai_interval_min", 60)))
     except Exception:
-        interval = 30
+        interval = 60
     interval = max(5, min(240, interval))
     try:
         confidence = float(cfg.get("ai_confidence", 0.6))
@@ -3836,6 +3851,14 @@ def _ai_settings() -> tuple[int, float]:
         confidence = 0.6
     confidence = min(max(confidence, 0.0), 1.0)
     return interval, confidence
+
+
+def _ai_use_news() -> bool:
+    """是否让 AI 分析/建议结合个股新闻与宏观/突发快讯（默认关闭，保持原逻辑）。"""
+    try:
+        return bool(load_ai_config().get("ai_use_news", False))
+    except Exception:
+        return False
 
 
 def _read_ai_signals() -> dict:
@@ -3905,7 +3928,9 @@ def _build_ai_advice_prompt(market_text: str, stock_texts: list[str],
         "严格只输出一个 JSON 对象（不要任何解释或 markdown 代码块），格式：\n"
         '{"股票代码": {"action": "买|卖|持有|观望", "confidence": 0.0到1.0的小数, '
         '"reason": "简明理由"}}\n'
-        "必须覆盖这些代码：" + "、".join(codes) + "\n\n"
+        "必须覆盖这些代码：" + "、".join(codes) + "\n"
+        "如提供了【个股/行业新闻】【宏观与突发事件快讯】，请结合其判断并简要注明依据，"
+        "区分确定事实与传闻，不得编造未提供的信息。\n\n"
         "【大盘与市场】\n" + market_text + "\n\n"
         "【自选股数据】\n" + "\n\n".join(stock_texts)
     )
@@ -3955,6 +3980,18 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 )
                 for c in codes
             ]
+            if _ai_use_news():
+                try:
+                    market_text = (
+                        market_text + "\n\n" + news_context.build_global_flash_text()
+                    )
+                    stock_texts = [
+                        news_context.build_stock_news_text(c, names.get(c, c))
+                        + "\n\n" + txt
+                        for c, txt in zip(codes, stock_texts)
+                    ]
+                except Exception:
+                    pass  # 资讯失败不影响原有建议
             prompt = _build_ai_advice_prompt(market_text, stock_texts, codes)
             text = _call_deepseek(
                 api_key, prompt, json_mode=True,
@@ -4073,21 +4110,33 @@ def page_ai() -> None:
             "置信度阈值（confidence）", min_value=0.0, max_value=1.0,
             value=float(saved_conf), step=0.05, format="%.2f", key="ai_conf_input",
         )
+        use_news_val = st.checkbox(
+            "结合个股新闻与宏观/突发事件快讯（阶段1）",
+            value=_ai_use_news(),
+            key="ai_use_news_input",
+            help=(
+                "勾选后：AI分析与AI建议的提示会加入个股新闻（stock_news_em）"
+                "与财联社/新浪宏观、地缘、突发快讯（关键词筛选）；"
+                "不勾选则保持原有逻辑（仅行情/技术/资金）。"
+            ),
+        )
         if st.button("保存 AI建议策略设置", key="save_ai_strategy_cfg"):
             try:
                 save_ai_config({
                     "ai_interval_min": int(interval_val),
                     "ai_confidence": float(conf_val),
+                    "ai_use_news": bool(use_news_val),
                 })
                 st.success(
                     f"已保存：每 {int(interval_val)} 分钟请求一次，"
-                    f"置信度阈值 {float(conf_val):.2f}"
+                    f"置信度阈值 {float(conf_val):.2f}，"
+                    f"资讯结合：{'开启' if use_news_val else '关闭'}"
                 )
             except Exception as exc:
                 st.error(f"保存失败：{exc}")
         st.caption(
-            "「AI建议」策略仅在交易时段、开启模拟交易且勾选该策略时，按上述间隔请求 DeepSeek；"
-            "置信度低于阈值的买/卖建议不触发交易；回放账本跳过该策略。"
+            "「AI建议」策略仅在交易时段、开启模拟交易且勾选该策略时，按上述间隔（默认60分钟）"
+            "请求 DeepSeek；置信度低于阈值的买/卖建议不触发交易；回放账本跳过该策略。"
         )
 
     st.divider()
