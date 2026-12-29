@@ -122,6 +122,23 @@ def _clean(text, limit: int) -> str:
     return s[:limit]
 
 
+def _call_with_timeout(fn, timeout: float, default=None):
+    """在守护子线程执行 fn，超时/异常返回 default，避免网络调用无限阻塞。"""
+    result = {"done": False, "value": default}
+
+    def target():
+        try:
+            result["value"] = fn()
+        except Exception:
+            result["value"] = default
+        result["done"] = True
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(timeout)
+    return result["value"] if result["done"] else default
+
+
 def _parse_ts(value) -> dt.datetime | None:
     text = str(value or "").strip()
     if not text:
@@ -137,10 +154,7 @@ def _parse_ts(value) -> dt.datetime | None:
 @st.cache_data(ttl=600, show_spinner=False)
 def get_stock_news(code: str, limit: int = 8, hours: int = 48) -> list:
     """个股/行业新闻（东财）。返回 [{title, summary, time, source}]，按时间过滤/截断。"""
-    try:
-        df = ak.stock_news_em(symbol=str(code))
-    except Exception:
-        return []
+    df = _call_with_timeout(lambda: ak.stock_news_em(symbol=str(code)), 15, None)
     if df is None or df.empty:
         return []
     now = dt.datetime.now()
@@ -169,7 +183,7 @@ def get_stock_news(code: str, limit: int = 8, hours: int = 48) -> list:
 
 def _fetch_cls_flashes() -> list:
     """财联社电报；字段 标题/内容/发布日期/发布时间。"""
-    df = ak.stock_info_global_cls(symbol="全部")
+    df = _call_with_timeout(lambda: ak.stock_info_global_cls(symbol="全部"), 15, None)
     if df is None or df.empty:
         return []
     out = []
@@ -190,7 +204,7 @@ def _fetch_cls_flashes() -> list:
 
 def _fetch_sina_flashes() -> list:
     """新浪全球快讯（兜底）；字段 时间/内容。"""
-    df = ak.stock_info_global_sina()
+    df = _call_with_timeout(lambda: ak.stock_info_global_sina(), 15, None)
     if df is None or df.empty:
         return []
     out = []
@@ -278,6 +292,7 @@ def build_global_flash_text() -> str:
 
 _NOTICE_LOCK = threading.Lock()
 _NOTICE_FETCHING: set = set()
+_NOTICE_FAIL_TS: dict = {}
 
 
 def _notice_path(date_str: str) -> Path:
@@ -299,6 +314,8 @@ def ensure_notice_cache_async(date_str: str | None = None) -> bool:
                 return False
         except Exception:
             pass
+    if time.time() - float(_NOTICE_FAIL_TS.get(date_str, 0) or 0) < 600:
+        return False
     with _NOTICE_LOCK:
         if date_str in _NOTICE_FETCHING:
             return False
@@ -307,25 +324,29 @@ def ensure_notice_cache_async(date_str: str | None = None) -> bool:
     def worker():
         try:
             rows = []
-            try:
-                df = ak.stock_notice_report(
+            df = _call_with_timeout(
+                lambda: ak.stock_notice_report(
                     symbol="全部", date=date_str.replace("-", "")
-                )
-                if df is not None and not df.empty:
-                    for _, r in df.iterrows():
-                        code = str(r.get("代码") or "").strip().zfill(6)
-                        if not code or code == "000000":
-                            continue
-                        rows.append({
-                            "code": code,
-                            "name": _clean(r.get("名称"), 20),
-                            "title": _clean(r.get("公告标题"), 100),
-                            "type": _clean(r.get("公告类型"), 30),
-                            "date": str(r.get("公告日期") or date_str),
-                            "url": str(r.get("网址") or ""),
-                        })
-            except Exception:
-                rows = []
+                ),
+                150,
+                None,
+            )
+            if df is None:
+                _NOTICE_FAIL_TS[date_str] = time.time()
+                return
+            if not df.empty:
+                for _, r in df.iterrows():
+                    code = str(r.get("代码") or "").strip().zfill(6)
+                    if not code or code == "000000":
+                        continue
+                    rows.append({
+                        "code": code,
+                        "name": _clean(r.get("名称"), 20),
+                        "title": _clean(r.get("公告标题"), 100),
+                        "type": _clean(r.get("公告类型"), 30),
+                        "date": str(r.get("公告日期") or date_str),
+                        "url": str(r.get("网址") or ""),
+                    })
             try:
                 NOTICE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(".tmp")
@@ -435,7 +456,9 @@ def ensure_industry_map_async() -> None:
             labels = []
             lb_to_name = {}
             try:
-                spot = ak.stock_sector_spot(indicator="新浪行业")
+                spot = _call_with_timeout(
+                    lambda: ak.stock_sector_spot(indicator="新浪行业"), 25, None
+                )
                 if spot is not None and not spot.empty and "label" in spot.columns:
                     labels = [str(x) for x in spot["label"].tolist()]
                     if "板块" in spot.columns:
@@ -446,7 +469,9 @@ def ensure_industry_map_async() -> None:
                 labels = []
             for lb in labels:
                 try:
-                    d = ak.stock_sector_detail(sector=lb)
+                    d = _call_with_timeout(
+                        lambda lb=lb: ak.stock_sector_detail(sector=lb), 10, None
+                    )
                     if d is None or d.empty:
                         continue
                     sector_name = lb_to_name.get(lb, lb)

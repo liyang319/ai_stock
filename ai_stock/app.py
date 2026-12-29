@@ -258,6 +258,32 @@ def fmt_market_cap(value_yi) -> str:
     return f"{value_yi:.0f}亿"
 
 
+def _call_with_timeout(fn, timeout: float, default=None, ctx=None):
+    """在带超时的守护子线程中执行 fn；超时或异常返回 default。
+
+    用于防止某些网络/第三方接口无超时导致后台任务永久卡住。
+    """
+    result = {"done": False, "value": default}
+
+    def target():
+        if ctx is not None:
+            try:
+                from streamlit.runtime.scriptrunner import add_script_run_ctx
+                add_script_run_ctx(ctx=ctx)
+            except Exception:
+                pass
+        try:
+            result["value"] = fn()
+        except Exception:
+            result["value"] = default
+        result["done"] = True
+
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    t.join(timeout)
+    return result["value"] if result["done"] else default
+
+
 def name_initials(name: str) -> str:
     py = "".join(lazy_pinyin(str(name), style=Style.FIRST_LETTER)).lower()
     return re.sub(r"[^a-z0-9]", "", py)
@@ -452,16 +478,17 @@ def get_fund_flow() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def get_tencent_metrics() -> tuple[dict, dict]:
-    """腾讯行情：总市值（亿元）与主力净流入（元），按 6 位代码索引。
+def get_tencent_metrics() -> tuple[dict, dict, dict]:
+    """腾讯行情：总市值（亿元）、主力净流入（元）与估值（PE/PB），按 6 位代码索引。
 
-    字段：zsz=总市值(亿元)，zljlr=主力净流入(万元)=zllr(主力流入)-zllc(主力流出)。
+    字段：zsz=总市值(亿元)，zljlr=主力净流入(万元)=zllr(主力流入)-zllc(主力流出)，
+    pe_ttm=市盈率TTM，pn=市净率。
     """
     try:
         df = ak.stock_zh_a_spot_tx()
     except Exception:
-        return {}, {}
-    caps, mains = {}, {}
+        return {}, {}, {}
+    caps, mains, vals = {}, {}, {}
     n = len(df)
     zszs = (
         pd.to_numeric(df["zsz"], errors="coerce").tolist()
@@ -471,7 +498,17 @@ def get_tencent_metrics() -> tuple[dict, dict]:
         pd.to_numeric(df["zljlr"], errors="coerce").tolist()
         if "zljlr" in df.columns else [None] * n
     )
-    for code, cap, mnet in zip(df["code"].astype(str), zszs, mains_raw):
+    pes = (
+        pd.to_numeric(df["pe_ttm"], errors="coerce").tolist()
+        if "pe_ttm" in df.columns else [None] * n
+    )
+    pbs = (
+        pd.to_numeric(df["pn"], errors="coerce").tolist()
+        if "pn" in df.columns else [None] * n
+    )
+    for code, cap, mnet, pe, pb in zip(
+        df["code"].astype(str), zszs, mains_raw, pes, pbs
+    ):
         m = re.search(r"\d{6}", code)
         if not m:
             continue
@@ -480,7 +517,11 @@ def get_tencent_metrics() -> tuple[dict, dict]:
             caps[c] = float(cap)
         if pd.notna(mnet):
             mains[c] = float(mnet) * 1e4  # 万元 -> 元
-    return caps, mains
+        pe_v = float(pe) if pd.notna(pe) else None
+        pb_v = float(pb) if pd.notna(pb) else None
+        if pe_v is not None or pb_v is not None:
+            vals[c] = {"pe": pe_v, "pb": pb_v}
+    return caps, mains, vals
 
 
 @st.cache_data(ttl=180, show_spinner=False)
@@ -914,22 +955,24 @@ def _index_daily_source(code: str):
 @st.cache_data(ttl=300, show_spinner=False)
 def get_index_kline(kind: str, symbol: str, days: int = 240) -> pd.DataFrame:
     """获取指数/物资历史日K，统一为 K线绘制所需的列。"""
-    try:
+    def _fetch():
         if kind == "a_index":
-            df = ak.stock_zh_index_daily(symbol=symbol)
-        elif kind == "us_index":
-            df = ak.index_us_stock_sina(symbol=symbol)
-        elif kind == "global_index":
-            df = ak.index_global_hist_sina(symbol=symbol)
-        elif kind == "hk_index":
-            df = ak.stock_hk_index_daily_sina(symbol=symbol)
-        elif kind == "commodity":
-            df = ak.futures_foreign_hist(symbol=symbol)
-        else:
-            return pd.DataFrame()
+            return ak.stock_zh_index_daily(symbol=symbol)
+        if kind == "us_index":
+            return ak.index_us_stock_sina(symbol=symbol)
+        if kind == "global_index":
+            return ak.index_global_hist_sina(symbol=symbol)
+        if kind == "hk_index":
+            return ak.stock_hk_index_daily_sina(symbol=symbol)
+        if kind == "commodity":
+            return ak.futures_foreign_hist(symbol=symbol)
+        return None
+
+    try:
+        df = _call_with_timeout(_fetch, 20, None)
     except Exception:
         return pd.DataFrame()
-    if df is None or df.empty:
+    if df is None or (hasattr(df, "empty") and df.empty):
         return pd.DataFrame()
     df = df.rename(columns={
         "date": "日期", "open": "开盘", "high": "最高", "low": "最低",
@@ -1589,7 +1632,7 @@ def collect_watch_snapshot(chart_type: str, period_label: str, range_label: str)
         except Exception as exc:
             errors.append(f"资金流数据获取失败：{exc}")
         try:
-            market_cap, main_net = get_tencent_metrics()
+            market_cap, main_net, _ = get_tencent_metrics()
         except Exception:
             market_cap, main_net = {}, {}
         for code in codes:
@@ -3562,38 +3605,56 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
             except Exception:
                 pass
         try:
-            snap = snapshot or collect_index_snapshot()
-            spot = get_a_spot()
-            flow = get_fund_flow()
-            cap_map, main_map = get_tencent_metrics()
+            snap = snapshot or _call_with_timeout(collect_index_snapshot, 35, {}, ctx)
+            spot = _call_with_timeout(get_a_spot, 15, pd.DataFrame(), ctx)
+            flow = _call_with_timeout(get_fund_flow, 15, pd.DataFrame(), ctx)
+            cap_map, main_map, val_map = _call_with_timeout(
+                get_tencent_metrics, 15, ({}, {}, {}), ctx
+            )
             prev5_map, prev_day_map = {}, {}
             for c in selected:
-                vols = _recent_prior_volumes(c, 5)
+                vols = _call_with_timeout(
+                    lambda c=c: _recent_prior_volumes(c, 5), 12, [], ctx
+                )
                 prev5_map[c] = sum(vols) / len(vols) if vols else None
                 prev_day_map[c] = vols[0] if vols else None
             market_text = _market_ai_context(snap)
-            stock_texts = [
-                _stock_ai_context(
-                    c, name_map.get(c, c), spot, flow,
-                    cap_map, main_map, prev5_map, prev_day_map,
+            stock_texts = []
+            for c in selected:
+                nm = name_map.get(c, c)
+                txt = _call_with_timeout(
+                    lambda c=c, nm=nm: _stock_ai_context(
+                        c, nm, spot, flow,
+                        cap_map, main_map, prev5_map, prev_day_map, val_map,
+                    ),
+                    30,
+                    f"### {c} {nm}\n（行情上下文获取超时）",
+                    ctx,
                 )
-                for c in selected
-            ]
+                stock_texts.append(txt)
             references = []
             if _ai_use_news():
-                try:
+                def _build_news():
                     news_context.prefetch_caches()
-                    market_text = (
-                        market_text + "\n\n" + news_context.build_market_news_text()
-                    )
-                    stock_texts = [
+                    m_news = news_context.build_market_news_text()
+                    items = [
                         news_context.build_stock_context(c, name_map.get(c, c))
-                        + "\n\n" + txt
-                        for c, txt in zip(selected, stock_texts)
+                        for c in selected
                     ]
-                    references = news_context.collect_references(selected, name_map)
-                except Exception:
-                    references = []  # 资讯失败不影响原有分析
+                    refs = news_context.collect_references(selected, name_map)
+                    return m_news, items, refs
+
+                m_news, s_news, refs = _call_with_timeout(
+                    _build_news, 45, ("", [], []), ctx
+                )
+                if m_news:
+                    market_text = market_text + "\n\n" + m_news
+                if s_news and len(s_news) == len(stock_texts):
+                    stock_texts = [
+                        (extra + "\n\n" + txt) if extra else txt
+                        for extra, txt in zip(s_news, stock_texts)
+                    ]
+                references = refs or []
             prompt = _build_ai_prompt(market_text, stock_texts)
             result = _call_deepseek(api_key, prompt)
             job = _read_ai_job()
@@ -3620,12 +3681,15 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
 
 
 def _ai_job_running(job: dict) -> bool:
-    """判断后台分析任务是否仍在进行（超过 300 秒视为已中断）。"""
+    """判断后台分析任务是否仍在进行（跨进程重启或超过 600 秒视为已中断）。"""
     if job.get("status") != "running":
+        return False
+    # 不是当前进程发起的任务（如应用重启后残留的 running 记录）直接视为已中断
+    if job.get("pid") != os.getpid():
         return False
     try:
         started = dt.datetime.strptime(job.get("started_at") or "", "%Y-%m-%d %H:%M:%S")
-        if (dt.datetime.now() - started).total_seconds() > 300:
+        if (dt.datetime.now() - started).total_seconds() > 600:
             return False
     except Exception:
         pass
@@ -3677,9 +3741,125 @@ def _render_ai_result(job: dict) -> None:
                 st.markdown(f"- **{kind}** {code_txt}[{when}] {title}{src_txt}")
 
 
+_SINA_INDUSTRY_TO_THS = {
+    "玻璃行业": ["建筑材料"],
+    "船舶制造": ["军工装备"],
+    "传媒娱乐": ["文化传媒", "影视院线", "游戏"],
+    "电力行业": ["电力"],
+    "电器行业": ["电网设备", "其他电源设备"],
+    "电子器件": ["元件", "其他电子", "半导体"],
+    "电子信息": ["软件开发", "IT服务", "计算机设备", "通信设备"],
+    "房地产": ["房地产"],
+    "发电设备": ["风电设备", "光伏设备", "电池"],
+    "飞机制造": ["军工装备"],
+    "纺织行业": ["纺织制造"],
+    "纺织机械": ["专用设备"],
+    "服装鞋类": ["服装家纺"],
+    "公路桥梁": ["公路铁路运输"],
+    "供水供气": ["燃气", "环境治理"],
+    "钢铁行业": ["钢铁"],
+    "环保行业": ["环保设备", "环境治理"],
+    "化工行业": ["化学原料", "化学制品"],
+    "化纤行业": ["化学纤维"],
+    "家电行业": ["白色家电", "黑色家电", "小家电"],
+    "酒店旅游": ["旅游及酒店"],
+    "家具行业": ["家居用品"],
+    "金融行业": ["银行", "证券", "保险", "多元金融"],
+    "交通运输": ["港口航运", "公路铁路运输", "物流", "机场航运"],
+    "机械行业": ["通用设备", "专用设备", "工程机械", "自动化设备"],
+    "建筑建材": ["建筑装饰", "建筑材料"],
+    "开发区": ["房地产"],
+    "酿酒行业": ["白酒", "饮料制造"],
+    "摩托车": ["汽车整车"],
+    "煤炭行业": ["煤炭开采加工"],
+    "农林牧渔": ["养殖业", "种植业与林业", "农产品加工", "农化制品"],
+    "农药化肥": ["农化制品"],
+    "汽车制造": ["汽车整车", "汽车零部件"],
+    "塑料制品": ["塑料制品"],
+    "水泥行业": ["建筑材料"],
+    "食品行业": ["食品加工制造", "饮料制造"],
+    "生物制药": ["生物制品", "化学制药", "中药"],
+    "商业百货": ["零售", "贸易"],
+    "石油行业": ["油气开采及服务", "石油加工贸易"],
+    "陶瓷行业": ["非金属材料"],
+    "物资外贸": ["贸易"],
+    "医疗器械": ["医疗器械"],
+    "仪器仪表": ["自动化设备"],
+    "印刷包装": ["包装印刷"],
+    "有色金属": ["工业金属", "贵金属", "小金属", "能源金属", "金属新材料"],
+    "综合行业": ["综合"],
+    "造纸行业": ["造纸"],
+    # 名称关键词兜底得到的行业
+    "半导体": ["半导体"],
+    "软件/信创": ["软件开发", "IT服务"],
+    "通信/算力": ["通信设备", "通信服务", "计算机设备"],
+    "消费电子": ["消费电子", "光学光电子"],
+    "医药生物": ["化学制药", "生物制品", "中药", "医疗服务"],
+    "银行": ["银行"],
+    "非银金融": ["证券", "保险", "多元金融"],
+    "白酒/食品饮料": ["白酒", "饮料制造", "食品加工制造"],
+    "能源/煤炭/石油": ["煤炭开采加工", "油气开采及服务", "石油加工贸易", "电力"],
+    "有色金属/稀土": ["工业金属", "贵金属", "小金属", "能源金属", "金属新材料"],
+    "电力设备/新能源": ["电池", "光伏设备", "风电设备", "电网设备", "其他电源设备"],
+    "汽车": ["汽车整车", "汽车零部件"],
+    "军工": ["军工装备", "军工电子"],
+    "房地产/建筑": ["房地产", "建筑装饰", "建筑材料"],
+    "机械/设备": ["通用设备", "专用设备", "工程机械", "自动化设备"],
+    "化工": ["化学原料", "化学制品", "化学纤维", "橡胶制品"],
+    "传媒/游戏": ["文化传媒", "游戏", "影视院线"],
+    "家电": ["白色家电", "黑色家电", "小家电", "厨卫电器"],
+    "纺织/服装": ["纺织制造", "服装家纺"],
+    "商贸零售": ["零售", "贸易", "互联网电商"],
+}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _ths_industry_changes(ths_name: str):
+    """同花顺行业指数近5日/近20日涨跌幅（%），返回 (chg5, chg20)。"""
+    today = dt.date.today()
+    start = (today - dt.timedelta(days=120)).strftime("%Y%m%d")
+    end = today.strftime("%Y%m%d")
+
+    def _fetch():
+        return ak.stock_board_industry_index_ths(
+            symbol=ths_name, start_date=start, end_date=end
+        )
+
+    df = _call_with_timeout(_fetch, 10, None)
+    if df is None or df.empty or "收盘价" not in df.columns:
+        return (None, None)
+    try:
+        close = pd.to_numeric(df.sort_values("日期")["收盘价"], errors="coerce")
+
+        def chg(n):
+            if len(close) > n and close.iloc[-1 - n]:
+                return float((close.iloc[-1] / close.iloc[-1 - n] - 1) * 100)
+            return None
+
+        return (chg(5), chg(20))
+    except Exception:
+        return (None, None)
+
+
+def _industry_bench_changes(industry: str):
+    """按行业映射取同花顺行业指数（多板块取等权均值）的近5/20日涨跌幅。"""
+    names = _SINA_INDUSTRY_TO_THS.get(str(industry or ""), [])
+    r5s, r20s = [], []
+    for nm in names:
+        r5, r20 = _ths_industry_changes(nm)
+        if r5 is not None:
+            r5s.append(r5)
+        if r20 is not None:
+            r20s.append(r20)
+    return (
+        sum(r5s) / len(r5s) if r5s else None,
+        sum(r20s) / len(r20s) if r20s else None,
+    )
+
+
 def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
-                      prev5_map, prev_day_map) -> str:
-    """组织单只股票的分析素材（实时/量能/资金/技术与近5日走势）。"""
+                      prev5_map, prev_day_map, valuation_map=None) -> str:
+    """组织单只股票的分析素材（实时/量能/资金/技术/估值/策略共识/相对强弱）。"""
     lines = [f"### {code} {name}"]
     row = spot[spot["代码"] == code] if not spot.empty else spot.iloc[0:0]
     flow_row = flow[flow["代码"] == code] if not flow.empty else flow.iloc[0:0]
@@ -3730,7 +3910,11 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
             f"主力净占比 {fp(main_ratio, 1)}",
         ])
     )
-    lines.append(f"- 市值：{fmt_market_cap(cap)}")
+    val = (valuation_map or {}).get(code) or {}
+    pe_v, pb_v = val.get("pe"), val.get("pb")
+    lines.append(
+        f"- 估值：总市值 {fmt_market_cap(cap)}，PE(TTM) {f(pe_v, 2)}，PB {f(pb_v, 2)}"
+    )
 
     try:
         today = dt.date.today()
@@ -3753,10 +3937,159 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
             lines.append(
                 f"- 日K技术：{ma_txt}；近5日 {fp(chg(5))}，近20日 {fp(chg(20))}"
             )
-            recent = daily.tail(60)
-            hi60 = to_float(pd.to_numeric(recent["最高"], errors="coerce").max())
-            lo60 = to_float(pd.to_numeric(recent["最低"], errors="coerce").min())
-            lines.append(f"- 近60日区间：最高 {f(hi60)}，最低 {f(lo60)}")
+            last_close = to_float(close.iloc[-1])
+
+            # 技术指标数值：RSI(14) / MACD(12,26,9) / BOLL(20,2)
+            try:
+                delta = close.diff()
+                gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+                loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+                rsi_s = 100 - 100 / (1 + gain / loss)
+                rsi_s = rsi_s.mask((loss == 0) & (gain > 0), 100.0)
+                rsi_s = rsi_s.mask((loss == 0) & (gain == 0), 50.0)
+                rsi_v = to_float(rsi_s.iloc[-1]) if len(close) >= 15 else None
+                ema_f = close.ewm(span=12, adjust=False).mean()
+                ema_s = close.ewm(span=26, adjust=False).mean()
+                dif = ema_f - ema_s
+                dea = dif.ewm(span=9, adjust=False).mean()
+                hist = (dif - dea) * 2
+                dif_v = to_float(dif.iloc[-1]) if len(close) >= 26 else None
+                dea_v = to_float(dea.iloc[-1]) if len(close) >= 26 else None
+                hist_v = to_float(hist.iloc[-1]) if len(close) >= 26 else None
+                ma20_s = close.rolling(20).mean()
+                sd20 = close.rolling(20).std(ddof=0)
+                boll_up = to_float((ma20_s + 2 * sd20).iloc[-1]) if len(close) >= 20 else None
+                boll_low = to_float((ma20_s - 2 * sd20).iloc[-1]) if len(close) >= 20 else None
+                lines.append(
+                    f"- 技术指标：RSI(14) {f(rsi_v, 1)}；MACD DIF {f(dif_v, 3)} / "
+                    f"DEA {f(dea_v, 3)} / 柱 {f(hist_v, 3)}；"
+                    f"BOLL 上轨 {f(boll_up)} / 下轨 {f(boll_low)}"
+                    f"（收盘 {f(last_close)}）"
+                )
+            except Exception:
+                pass
+
+            # 均线排列与位置
+            try:
+                ma5, ma10, ma20, ma60 = last_ma(5), last_ma(10), last_ma(20), last_ma(60)
+                arr = "数据不足"
+                if None not in (ma5, ma10, ma20):
+                    if ma5 > ma10 > ma20:
+                        arr = "短期多头排列(MA5>MA10>MA20)"
+                    elif ma5 < ma10 < ma20:
+                        arr = "短期空头排列(MA5<MA10<MA20)"
+                    else:
+                        arr = "均线交织"
+                pos_parts = []
+                if last_close is not None:
+                    if ma20 is not None:
+                        pos_parts.append("站上MA20" if last_close >= ma20 else "跌破MA20")
+                    if ma60 is not None:
+                        pos_parts.append("站上MA60" if last_close >= ma60 else "跌破MA60")
+                lines.append(
+                    f"- 均线形态：{arr}；{'，'.join(pos_parts) if pos_parts else '--'}"
+                )
+            except Exception:
+                pass
+
+            # 60日区间位置与波动率
+            try:
+                recent = daily.tail(60)
+                hi60 = to_float(pd.to_numeric(recent["最高"], errors="coerce").max())
+                lo60 = to_float(pd.to_numeric(recent["最低"], errors="coerce").min())
+                dist_hi = (
+                    (hi60 - last_close) / hi60 * 100
+                    if (hi60 and last_close is not None) else None
+                )
+                dist_lo = (
+                    (last_close - lo60) / lo60 * 100
+                    if (lo60 and last_close is not None) else None
+                )
+                ret20 = close.pct_change().tail(20).dropna()
+                vol20 = (
+                    float(ret20.std(ddof=0) * np.sqrt(252) * 100)
+                    if len(ret20) >= 10 else None
+                )
+                lines.append(
+                    f"- 区间与波动：近60日最高 {f(hi60)} / 最低 {f(lo60)}，"
+                    f"距高点 {f(dist_hi, 1, '%')}、距低点 {f(dist_lo, 1, '%')}；"
+                    f"20日年化波动率 {f(vol20, 1, '%')}"
+                )
+            except Exception:
+                pass
+
+            # 相对大盘（沪深300）强弱
+            try:
+                bench = get_index_kline("a_index", "sh000300")
+                if bench is not None and not bench.empty:
+                    bclose = pd.to_numeric(
+                        bench.sort_values("日期")["收盘"], errors="coerce"
+                    )
+
+                    def bchg(n):
+                        if len(bclose) > n and bclose.iloc[-1 - n]:
+                            return float((bclose.iloc[-1] / bclose.iloc[-1 - n] - 1) * 100)
+                        return None
+
+                    s5, s20 = chg(5), chg(20)
+                    b5, b20 = bchg(5), bchg(20)
+                    rel = []
+                    if s5 is not None and b5 is not None:
+                        rel.append(
+                            f"近5日超额 {s5 - b5:+.1f}%（个股 {s5:+.1f}% vs 沪深300 {b5:+.1f}%）"
+                        )
+                    if s20 is not None and b20 is not None:
+                        rel.append(
+                            f"近20日超额 {s20 - b20:+.1f}%（个股 {s20:+.1f}% vs 沪深300 {b20:+.1f}%）"
+                        )
+                    if rel:
+                        lines.append("- 相对强弱：" + "；".join(rel))
+            except Exception:
+                pass
+
+            # 相对同行业（同花顺行业指数等权基准）
+            try:
+                industry = news_context.get_stock_industry(code, name)
+                i5, i20 = _industry_bench_changes(industry)
+                s5, s20 = chg(5), chg(20)
+                ind_rel = []
+                if s5 is not None and i5 is not None:
+                    ind_rel.append(
+                        f"近5日相对行业超额 {s5 - i5:+.1f}%（行业[{industry}] {i5:+.1f}%）"
+                    )
+                if s20 is not None and i20 is not None:
+                    ind_rel.append(
+                        f"近20日相对行业超额 {s20 - i20:+.1f}%（行业[{industry}] {i20:+.1f}%）"
+                    )
+                if ind_rel:
+                    lines.append("- 相对行业：" + "；".join(ind_rel))
+            except Exception:
+                pass
+
+            # 多策略共识（技术策略，不含 AI建议）
+            try:
+                buys, sells = [], []
+                for sname, sfn in STRATEGY_RUNNERS.items():
+                    if sname == AI_STRATEGY_NAME:
+                        continue
+                    try:
+                        act = sfn(daily)
+                    except Exception:
+                        act = None
+                    if act == "买":
+                        buys.append(sname)
+                    elif act == "卖":
+                        sells.append(sname)
+                total = len(STRATEGY_RUNNERS) - 1
+                buy_txt = f"（{'、'.join(buys)}）" if buys else ""
+                sell_txt = f"（{'、'.join(sells)}）" if sells else ""
+                lines.append(
+                    f"- 策略共识（基于最新日K，共 {total} 个技术策略）："
+                    f"买入 {len(buys)} 个{buy_txt}，卖出 {len(sells)} 个{sell_txt}，其余无信号"
+                )
+            except Exception:
+                pass
+
             tail5 = []
             for _, r in daily.tail(5).iterrows():
                 d = pd.to_datetime(r["日期"]).strftime("%m-%d")
@@ -3787,6 +4120,36 @@ def _market_ai_context(snapshot: dict) -> str:
             parts.append(f"{label} {p_txt}（{pct_txt}）")
         if parts:
             lines.append("指数：" + "；".join(parts))
+
+    def _append_index_group(snap_key, group_items, title):
+        df_ = snapshot.get(snap_key, pd.DataFrame())
+        if not isinstance(df_, pd.DataFrame) or df_.empty:
+            return
+        parts_ = []
+        for code_, label_ in group_items:
+            r_ = df_[df_["代码"] == code_]
+            if r_.empty:
+                continue
+            p_ = to_float(r_.iloc[0].get("最新价"))
+            pct_ = to_float(r_.iloc[0].get("涨跌幅"))
+            if p_ is not None and pct_ is not None:
+                parts_.append(f"{label_} {p_:.2f}（{pct_:+.2f}%）")
+            else:
+                parts_.append(f"{label_} --")
+        if parts_:
+            lines.append(f"{title}：" + "；".join(parts_))
+
+    _append_index_group(
+        "global_spot",
+        [(code_, label_) for _k, _s, code_, label_ in GLOBAL_INDEXES],
+        "全球主要指数",
+    )
+    _append_index_group("hk_index_spot", HK_INDEXES, "港股指数")
+    _append_index_group(
+        "commodity_spot",
+        [(sym_, label_) for sym_, _kw, label_ in COMMODITIES],
+        "主要物资（黄金/白银/原油/天然气/铜）",
+    )
     b = snapshot.get("breadth")
     if b:
         lines.append(
@@ -3840,6 +4203,16 @@ def _market_ai_context(snapshot: dict) -> str:
                 f"{r['板块']}({r['涨跌幅']:+.2f}%)" for _, r in bottom.iterrows()
             )
         )
+        if "板块" in sectors.columns:
+            tech = sectors[sectors["板块"].isin(TECH_SECTORS)]
+            if not tech.empty:
+                tech = tech.sort_values("涨跌幅", ascending=False)
+                pieces = []
+                for _, r in tech.iterrows():
+                    net = r.get("净流入")
+                    net_txt = f"{float(net):+.1f}亿" if pd.notna(net) else "--"
+                    pieces.append(f"{r['板块']}({r['涨跌幅']:+.2f}%,{net_txt})")
+                lines.append("科技主要板块：" + "、".join(pieces))
     return "\n".join(lines)
 
 
@@ -3983,13 +4356,17 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
         now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         date_str = dt.date.today().strftime("%Y-%m-%d")
         try:
-            snap = snapshot or collect_index_snapshot()
-            spot = get_a_spot()
-            flow = get_fund_flow()
-            cap_map, main_map = get_tencent_metrics()
+            snap = snapshot or _call_with_timeout(collect_index_snapshot, 35, {}, ctx)
+            spot = _call_with_timeout(get_a_spot, 15, pd.DataFrame(), ctx)
+            flow = _call_with_timeout(get_fund_flow, 15, pd.DataFrame(), ctx)
+            cap_map, main_map, val_map = _call_with_timeout(
+                get_tencent_metrics, 15, ({}, {}, {}), ctx
+            )
             prev5_map, prev_day_map = {}, {}
             for c in codes:
-                vols = _recent_prior_volumes(c, 5)
+                vols = _call_with_timeout(
+                    lambda c=c: _recent_prior_volumes(c, 5), 12, [], ctx
+                )
                 prev5_map[c] = sum(vols) / len(vols) if vols else None
                 prev_day_map[c] = vols[0] if vols else None
             names = (
@@ -3997,28 +4374,42 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 if not spot.empty else {}
             )
             market_text = _market_ai_context(snap)
-            stock_texts = [
-                _stock_ai_context(
-                    c, names.get(c, c), spot, flow,
-                    cap_map, main_map, prev5_map, prev_day_map,
+            stock_texts = []
+            for c in codes:
+                nm = names.get(c, c)
+                txt = _call_with_timeout(
+                    lambda c=c, nm=nm: _stock_ai_context(
+                        c, nm, spot, flow,
+                        cap_map, main_map, prev5_map, prev_day_map, val_map,
+                    ),
+                    30,
+                    f"### {c} {nm}\n（行情上下文获取超时）",
+                    ctx,
                 )
-                for c in codes
-            ]
+                stock_texts.append(txt)
             references = []
             if _ai_use_news():
-                try:
+                def _build_news():
                     news_context.prefetch_caches()
-                    market_text = (
-                        market_text + "\n\n" + news_context.build_market_news_text()
-                    )
-                    stock_texts = [
+                    m_news = news_context.build_market_news_text()
+                    items = [
                         news_context.build_stock_context(c, names.get(c, c))
-                        + "\n\n" + txt
-                        for c, txt in zip(codes, stock_texts)
+                        for c in codes
                     ]
-                    references = news_context.collect_references(codes, names)
-                except Exception:
-                    references = []  # 资讯失败不影响原有建议
+                    refs = news_context.collect_references(codes, names)
+                    return m_news, items, refs
+
+                m_news, s_news, refs = _call_with_timeout(
+                    _build_news, 45, ("", [], []), ctx
+                )
+                if m_news:
+                    market_text = market_text + "\n\n" + m_news
+                if s_news and len(s_news) == len(stock_texts):
+                    stock_texts = [
+                        (extra + "\n\n" + txt) if extra else txt
+                        for extra, txt in zip(s_news, stock_texts)
+                    ]
+                references = refs or []
             prompt = _build_ai_advice_prompt(market_text, stock_texts, codes)
             text = _call_deepseek(
                 api_key, prompt, json_mode=True,
@@ -4219,6 +4610,7 @@ def page_ai() -> None:
                 "result": "",
                 "error": "",
                 "selected": selected,
+                "pid": os.getpid(),
                 "started_at": now_str,
                 "finished_at": "",
             })
