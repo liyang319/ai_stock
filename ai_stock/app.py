@@ -651,14 +651,14 @@ def get_sector_rank() -> pd.DataFrame:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def get_limit_stats() -> dict | None:
-    """涨跌停/炸板家数（东财涨停、跌停、炸板池，按当前交易日）。"""
+    """涨跌停/炸板/连板高度/晋级率（东财涨停、跌停、炸板、昨日涨停池）。"""
     trade_date = dt.date.today().strftime("%Y%m%d")
-    try:
-        zt = ak.stock_zt_pool_em(date=trade_date)
-        dt_pool = ak.stock_zt_pool_dtgc_em(date=trade_date)
-        zb = ak.stock_zt_pool_zbgc_em(date=trade_date)
-    except Exception:
-        return None
+    zt = _call_with_timeout(lambda: ak.stock_zt_pool_em(date=trade_date), 12, None)
+    dt_pool = _call_with_timeout(lambda: ak.stock_zt_pool_dtgc_em(date=trade_date), 12, None)
+    zb = _call_with_timeout(lambda: ak.stock_zt_pool_zbgc_em(date=trade_date), 12, None)
+    prev_pool = _call_with_timeout(
+        lambda: ak.stock_zt_pool_previous_em(date=trade_date), 12, None
+    )
     limit_up = 0 if zt is None else len(zt)
     limit_down = 0 if dt_pool is None else len(dt_pool)
     broken = 0 if zb is None else len(zb)
@@ -666,11 +666,45 @@ def get_limit_stats() -> dict | None:
         return None
     attempted = limit_up + broken
     broken_rate = broken / attempted * 100 if attempted > 0 else None
+
+    max_board = 0
+    try:
+        if zt is not None and not zt.empty and "连板数" in zt.columns:
+            board_vals = pd.to_numeric(zt["连板数"], errors="coerce").dropna()
+            if not board_vals.empty:
+                max_board = int(board_vals.max())
+    except Exception:
+        max_board = 0
+
+    promote_ratio = None
+    prev_avg_chg = None
+    prev_count = 0
+    try:
+        if prev_pool is not None and not prev_pool.empty:
+            prev_count = len(prev_pool)
+            if "涨跌幅" in prev_pool.columns:
+                chg_vals = pd.to_numeric(prev_pool["涨跌幅"], errors="coerce").dropna()
+                if not chg_vals.empty:
+                    prev_avg_chg = float(chg_vals.mean())
+            if "最新价" in prev_pool.columns and "涨停价" in prev_pool.columns:
+                prices = pd.to_numeric(prev_pool["最新价"], errors="coerce")
+                limits = pd.to_numeric(prev_pool["涨停价"], errors="coerce")
+                ok = prices.notna() & limits.notna()
+                if ok.any():
+                    promoted = int((prices[ok] >= limits[ok] - 0.001).sum())
+                    promote_ratio = promoted / prev_count * 100 if prev_count else None
+    except Exception:
+        pass
+
     return {
         "limit_up": limit_up,
         "limit_down": limit_down,
         "broken": broken,
         "broken_rate": broken_rate,
+        "max_board": max_board,
+        "promote_ratio": promote_ratio,
+        "prev_limit_up_count": prev_count,
+        "prev_limit_up_avg_chg": prev_avg_chg,
     }
 
 
@@ -1522,6 +1556,7 @@ def collect_index_snapshot() -> dict:
     market_amount_delta = None
     market_amount_vs_ma5 = None
     market_amount_vs_ma20 = None
+    market_amount_pct20 = None
     if market_amount and market_amount > 0:
         today = dt.date.today().strftime("%Y-%m-%d")
         try:
@@ -1538,6 +1573,9 @@ def collect_index_snapshot() -> dict:
                 ma20 = sum(hist[:20]) / 20
                 if ma20 > 0:
                     market_amount_vs_ma20 = (float(market_amount) / ma20 - 1) * 100
+            if len(hist) >= 5:
+                below = sum(1 for v in hist if float(v) < float(market_amount))
+                market_amount_pct20 = below / len(hist) * 100
         except Exception as exc:
             errors.append(f"成交额历史记录失败：{exc}")
 
@@ -1554,6 +1592,7 @@ def collect_index_snapshot() -> dict:
         "market_amount_delta": market_amount_delta,
         "market_amount_vs_ma5": market_amount_vs_ma5,
         "market_amount_vs_ma20": market_amount_vs_ma20,
+        "market_amount_pct20": market_amount_pct20,
         "market_amount_sh": market_amount_sh,
         "market_amount_sz": market_amount_sz,
         "market_amount_bj": market_amount_bj,
@@ -2219,6 +2258,26 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
     if limit_stats:
         br = limit_stats.get("broken_rate")
         br_txt = f"{br:.1f}%" if br is not None else "--"
+        extra_parts = []
+        if limit_stats.get("max_board"):
+            extra_parts.append(
+                f"<span style='color:#888;white-space:nowrap'>最高连板 "
+                f"<span style='color:{UP_COLOR};font-weight:600'>"
+                f"{limit_stats['max_board']}</span> 板</span>"
+            )
+        if limit_stats.get("promote_ratio") is not None:
+            extra_parts.append(
+                f"<span style='color:#888;white-space:nowrap'>晋级率 "
+                f"<span style='color:#333;font-weight:600'>"
+                f"{limit_stats['promote_ratio']:.1f}%</span></span>"
+            )
+        if limit_stats.get("prev_limit_up_avg_chg") is not None:
+            pc = limit_stats["prev_limit_up_avg_chg"]
+            pc_color = UP_COLOR if pc > 0 else DOWN_COLOR if pc < 0 else FLAT_COLOR
+            extra_parts.append(
+                f"<span style='color:#888;white-space:nowrap'>昨日涨停今日 "
+                f"<span style='color:{pc_color};font-weight:600'>{pc:+.2f}%</span></span>"
+            )
         limit_html = (
             "<div style='display:flex;align-items:center;gap:18px;flex-wrap:wrap'>"
             "<span style='color:#555;font-size:0.92rem;white-space:nowrap'>涨跌停情绪</span>"
@@ -2229,7 +2288,8 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
             f"<span style='color:#888;white-space:nowrap'>炸板 {limit_stats['broken']:,} 家</span>"
             f"<span style='color:#888;white-space:nowrap'>炸板率 "
             f"<span style='color:#f59e0b;font-weight:600'>{br_txt}</span></span>"
-            "</div>"
+            + "".join(extra_parts)
+            + "</div>"
         )
 
     st.markdown(
@@ -3669,6 +3729,25 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 references = refs or []
             prompt = _build_ai_prompt(market_text, stock_texts)
             result = _call_deepseek(api_key, prompt)
+            try:
+                review_prompt = _build_ai_review_prompt(
+                    market_text, stock_texts, result
+                )
+                review = _call_deepseek(
+                    api_key, review_prompt,
+                    system=(
+                        "你是严谨的A股分析审校助手，只依据给定数据核对与挑错，"
+                        "不臆造信息。"
+                    ),
+                )
+                if review and review.strip():
+                    result = (
+                        result.rstrip()
+                        + "\n\n---\n### 🔍 第二阶段复核（审校意见）\n\n"
+                        + review.strip()
+                    )
+            except Exception:
+                pass
             job = _read_ai_job()
             if job.get("id") == job_id:
                 job.update({
@@ -3927,6 +4006,26 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
     lines.append(
         f"- 估值：总市值 {fmt_market_cap(cap)}，PE(TTM) {f(pe_v, 2)}，PB {f(pb_v, 2)}"
     )
+
+    # P2 新数据源：基本面财务 / 龙虎榜 / 概念板块
+    try:
+        lines.append(news_context.build_financial_text(code, name).replace("\n", " "))
+    except Exception:
+        pass
+    try:
+        lines.append(news_context.build_lhb_text(code, name).replace("\n", " "))
+    except Exception:
+        pass
+    try:
+        lines.append(news_context.build_margin_text(code, name).replace("\n", " "))
+    except Exception:
+        pass
+    try:
+        concepts = news_context.get_stock_concepts(code)
+        if concepts:
+            lines.append("- 概念板块：" + "、".join(concepts))
+    except Exception:
+        pass
 
     try:
         today = dt.date.today()
@@ -4240,14 +4339,25 @@ def _market_ai_context(snapshot: dict) -> str:
             s += f"，较5日均 {m5:+.1f}%"
         if m20 is not None:
             s += f"，较20日均 {m20:+.1f}%"
+        pct20 = snapshot.get("market_amount_pct20")
+        if pct20 is not None:
+            s += f"，近20日分位 {pct20:.0f}%"
         lines.append(s)
     ls = snapshot.get("limit_stats")
     if ls:
         br = ls.get("broken_rate")
         br_txt = f"{br:.1f}%" if br is not None else "--"
+        lim_extra = []
+        if ls.get("max_board"):
+            lim_extra.append(f"最高连板 {ls['max_board']} 板")
+        if ls.get("promote_ratio") is not None:
+            lim_extra.append(f"晋级率 {ls['promote_ratio']:.1f}%")
+        if ls.get("prev_limit_up_avg_chg") is not None:
+            lim_extra.append(f"昨日涨停今日平均 {ls['prev_limit_up_avg_chg']:+.2f}%")
         lines.append(
             f"涨跌停：涨停 {ls['limit_up']}，跌停 {ls['limit_down']}，"
             f"炸板 {ls['broken']}，炸板率 {br_txt}"
+            + ("；" + "，".join(lim_extra) if lim_extra else "")
         )
     mf = snapshot.get("main_flow")
     if mf:
@@ -4316,6 +4426,38 @@ def _build_ai_prompt(market_text: str, stock_texts: list[str]) -> str:
         "5. 最后声明：仅供参考，不构成投资建议。\n\n"
         "【大盘与市场】\n" + market_text + "\n\n"
         "【自选股数据】\n" + "\n\n".join(stock_texts)
+    )
+
+
+def _build_ai_review_prompt(market_text: str, stock_texts: list[str],
+                            first_result: str) -> str:
+    """第二阶段复核提示词：对照原始数据挑错并修正结论。"""
+    return (
+        "你是一名审校分析师。下面是【原始行情数据】和【第一阶段分析结论】。\n"
+        "请做第二阶段复核：\n"
+        "1. 核对第一阶段结论与数据是否一致（数值、涨跌、估值、技术指标、公告/新闻引用）。\n"
+        "2. 指出明显错误、过度推断、前后矛盾或遗漏的关键风险点（如无问题请明确说明）。\n"
+        "3. 对每只股票给出最终复核意见：维持/修正结论，并给出调整后的置信度（高/中/低）。\n"
+        "4. 不得引入原始数据中不存在的新事实；最后声明仅供参考。\n\n"
+        "【原始行情数据】\n" + market_text + "\n\n" + "\n\n".join(stock_texts)
+        + "\n\n【第一阶段分析结论】\n" + first_result
+    )
+
+
+def _build_ai_advice_review_prompt(market_text: str, stock_texts: list[str],
+                                   codes: list[str], first_advice: dict) -> str:
+    """AI建议第二阶段复核：对照数据校核第一轮 JSON 并输出最终 JSON。"""
+    return (
+        "你是A股分析审校助手。以下是原始行情数据与第一轮操作建议 JSON。\n"
+        "请做第二阶段复核：逐只核对建议与数据是否一致，修正明显错误、过度乐观/悲观"
+        "或置信度不合理之处。\n"
+        "严格只输出最终 JSON 对象（不要任何解释或 markdown 代码块），格式与第一轮相同：\n"
+        '{"股票代码": {"action": "买|卖|持有|观望", "confidence": 0.0到1.0的小数, '
+        '"reason": "简明理由"}}\n'
+        "必须覆盖这些代码：" + "、".join(codes) + "\n"
+        "不得引入原始数据中不存在的新事实。\n\n"
+        "【原始行情数据】\n" + market_text + "\n\n" + "\n\n".join(stock_texts)
+        + "\n\n【第一轮建议 JSON】\n" + json.dumps(first_advice, ensure_ascii=False)
     )
 
 
@@ -4502,6 +4644,23 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 system="你是严谨的A股行情分析助手，只依据给定数据，严格按指定JSON格式输出，不臆造数据。",
             )
             advice = _parse_ai_advice(text, codes)
+            if advice:
+                try:
+                    review_prompt = _build_ai_advice_review_prompt(
+                        market_text, stock_texts, codes, advice
+                    )
+                    review_text = _call_deepseek(
+                        api_key, review_prompt, json_mode=True,
+                        system=(
+                            "你是严谨的A股分析审校助手，只依据给定数据复核并输出最终JSON，"
+                            "不臆造数据。"
+                        ),
+                    )
+                    reviewed = _parse_ai_advice(review_text, codes)
+                    if reviewed:
+                        advice = reviewed
+                except Exception:
+                    pass
             try:
                 price_map = {}
                 if not spot.empty and "最新价" in spot.columns:
@@ -4783,7 +4942,7 @@ def _maybe_request_ai_advice(watch_snapshot: dict, idx_snapshot: dict) -> None:
     lock = strategy_ai.AI_SIGNALS_FILE.with_suffix(".lock")
     try:
         if lock.exists():
-            if time.time() - lock.stat().st_mtime < 240:
+            if time.time() - lock.stat().st_mtime < 360:
                 return  # 正在请求中
             lock.unlink()  # 过期锁
     except Exception:

@@ -22,6 +22,9 @@ import streamlit as st
 _BASE = Path(__file__).resolve().parent
 NOTICE_CACHE_DIR = Path(os.environ.get("AI_NOTICE_CACHE_DIR", _BASE / "notice_cache"))
 INDUSTRY_CACHE_FILE = Path(os.environ.get("AI_INDUSTRY_CACHE", _BASE / "industry_map.json"))
+LHB_CACHE_FILE = Path(os.environ.get("AI_LHB_CACHE", _BASE / "lhb_cache.json"))
+CONCEPT_CACHE_FILE = Path(os.environ.get("AI_CONCEPT_CACHE", _BASE / "concept_map.json"))
+MARGIN_CACHE_FILE = Path(os.environ.get("AI_MARGIN_CACHE", _BASE / "margin_cache.json"))
 
 GLOBAL_EVENT_KEYWORDS = (
     "战争", "冲突", "袭击", "导弹", "军事", "停火", "谈判", "制裁", "封锁",
@@ -533,9 +536,13 @@ def build_event_impact_text(code: str, name: str = "") -> str:
         f"{x.get('title', '')} {x.get('summary', '')}" for x in news
     ]
     blob = " ".join(texts)
+    concepts = get_stock_concepts(code)
+    concept_txt = "、".join(concepts)
+    hay = f"{industry} {name} {concept_txt}"
     lines = [
         "【行业与事件影响】",
         f"- 所属行业（新浪行业映射/名称推断，仅供参考）：{industry}",
+        f"- 所属概念：{concept_txt or '暂无'}",
     ]
     matched_any = False
     for rule in SECTOR_EVENT_RULES:
@@ -545,14 +552,14 @@ def build_event_impact_text(code: str, name: str = "") -> str:
         benefit = list(rule.get("benefit", ()))
         pressured = list(rule.get("pressured", ()))
         rel = "间接/情绪影响"
-        if any(b in industry or b in str(name) for b in benefit):
+        if any(b in hay for b in benefit):
             rel = "可能偏受益"
-        elif any(p in industry or p in str(name) for p in pressured):
+        elif any(p in hay for p in pressured):
             rel = "可能偏承压"
         lines.append(
             f"- 触发事件「{rule['tag']}」：直接受益方向 "
             f"{('、'.join(benefit) or '无')}；承压方向 "
-            f"{('、'.join(pressured) or '无')} → 与当前行业[{industry}]关系：{rel}"
+            f"{('、'.join(pressured) or '无')} → 与当前行业/概念关系：{rel}"
         )
     if not matched_any:
         lines.append("- 近期快讯/新闻未命中预置事件规则。")
@@ -609,12 +616,443 @@ def collect_references(codes: list[str], name_map: dict | None = None) -> list:
 
 
 def prefetch_caches() -> None:
-    """预取当日公告与行业映射（后台线程，不阻塞）。"""
+    """预取当日公告、行业映射、龙虎榜与概念板块（后台线程，不阻塞）。"""
+    for fn in (
+        ensure_notice_cache_async,
+        ensure_industry_map_async,
+        ensure_lhb_cache_async,
+        ensure_concept_map_async,
+        ensure_margin_cache_async,
+    ):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------- 阶段P2：基本面 / 龙虎榜 / 概念板块
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def get_financial_summary(code: str) -> dict:
+    """最近报告期主要财务指标（同花顺财务摘要，按报告期优先）。"""
+    df = None
+    for indicator in ("按报告期", "按年度"):
+        try:
+            df = _call_with_timeout(
+                lambda indicator=indicator: ak.stock_financial_abstract_ths(
+                    symbol=str(code), indicator=indicator
+                ),
+                15,
+                None,
+            )
+        except Exception:
+            df = None
+        if df is not None and not df.empty:
+            break
+    if df is None or df.empty:
+        return {}
+
+    def _cv(val):
+        s = str(val).strip()
+        if s in ("", "False", "True", "None", "nan", "--"):
+            return None
+        return s
+
     try:
-        ensure_notice_cache_async()
+        if "报告期" in df.columns:
+            df = df.sort_values("报告期")
     except Exception:
         pass
+    row = df.iloc[-1]
+    out = {
+        "period": _cv(row.get("报告期")),
+        "revenue_growth": _cv(row.get("营业总收入同比增长率")),
+        "profit_growth": _cv(row.get("净利润同比增长率")),
+        "gross_margin": _cv(row.get("销售毛利率")),
+        "roe": _cv(row.get("净资产收益率")),
+        "debt_ratio": _cv(row.get("资产负债率")),
+        "net_margin": _cv(row.get("销售净利率")),
+        "eps": _cv(row.get("基本每股收益")),
+    }
+    return out if any(out.values()) else {}
+
+
+def build_financial_text(code: str, name: str = "") -> str:
+    fin = get_financial_summary(code)
+    head = f"【基本面财务（{name or code}）】"
+    if not fin:
+        return head + "\n暂无可用财务数据。"
+    mapping = [
+        ("period", "报告期"), ("revenue_growth", "营收同比"),
+        ("profit_growth", "净利同比"), ("gross_margin", "毛利率"),
+        ("roe", "ROE"), ("net_margin", "销售净利率"),
+        ("debt_ratio", "资产负债率"), ("eps", "基本EPS"),
+    ]
+    parts = [f"{label} {fin[k]}" for k, label in mapping if fin.get(k)]
+    return head + "\n- " + "，".join(parts)
+
+
+_LHB_LOCK = threading.Lock()
+_LHB_FETCHING = {"flag": False}
+_LHB_FAIL_TS = {"ts": 0.0}
+
+
+def _load_lhb_rows() -> list:
     try:
-        ensure_industry_map_async()
+        data = json.loads(LHB_CACHE_FILE.read_text(encoding="utf-8"))
+        if str(data.get("date")) == _today_str():
+            rows = data.get("rows") or []
+            return rows if isinstance(rows, list) else []
     except Exception:
         pass
+    return []
+
+
+def ensure_lhb_cache_async() -> None:
+    """若当日龙虎榜缓存缺失，后台抓取近15日龙虎榜明细并落盘。"""
+    if _load_lhb_rows():
+        return
+    if time.time() - float(_LHB_FAIL_TS.get("ts", 0) or 0) < 600:
+        return
+    with _LHB_LOCK:
+        if _LHB_FETCHING["flag"]:
+            return
+        _LHB_FETCHING["flag"] = True
+
+    def worker():
+        try:
+            today = dt.date.today()
+            start = (today - dt.timedelta(days=15)).strftime("%Y%m%d")
+            end = today.strftime("%Y%m%d")
+            df = _call_with_timeout(
+                lambda: ak.stock_lhb_detail_em(start_date=start, end_date=end),
+                30,
+                None,
+            )
+            if df is None:
+                _LHB_FAIL_TS["ts"] = time.time()
+                return
+            rows = []
+            if not df.empty:
+                for _, r in df.iterrows():
+                    code = str(r.get("代码") or "").strip().zfill(6)
+                    if not code or code == "000000":
+                        continue
+                    net = r.get("龙虎榜净买额")
+                    try:
+                        net = float(net) if pd.notna(net) else None
+                    except Exception:
+                        net = None
+                    rows.append({
+                        "code": code,
+                        "date": str(r.get("上榜日") or ""),
+                        "reason": _clean(r.get("上榜原因"), 60),
+                        "net": net,
+                        "interpret": _clean(r.get("解读"), 30),
+                    })
+            try:
+                tmp = LHB_CACHE_FILE.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps(
+                        {"date": _today_str(), "fetched_ts": time.time(), "rows": rows},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, LHB_CACHE_FILE)
+            except Exception:
+                pass
+        finally:
+            with _LHB_LOCK:
+                _LHB_FETCHING["flag"] = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def get_lhb_recent(code: str, limit: int = 3) -> list:
+    code = str(code).strip().zfill(6)
+    rows = [r for r in _load_lhb_rows() if str(r.get("code", "")).zfill(6) == code]
+    rows.sort(key=lambda r: str(r.get("date", "")), reverse=True)
+    return rows[:limit]
+
+
+def build_lhb_text(code: str, name: str = "") -> str:
+    try:
+        ensure_lhb_cache_async()
+    except Exception:
+        pass
+    rows = get_lhb_recent(code)
+    head = f"【龙虎榜（{name or code}，近15日）】"
+    if not rows:
+        if not LHB_CACHE_FILE.exists():
+            return head + "\n龙虎榜缓存准备中，暂无数据。"
+        return head + "\n近期无龙虎榜上榜记录。"
+    lines = [head]
+    for i, r in enumerate(rows, start=1):
+        net = r.get("net")
+        net_txt = f"{float(net) / 1e8:+.2f}亿" if net is not None else "--"
+        lines.append(
+            f"{i}. [{r.get('date', '')}] {r.get('reason', '')}；"
+            f"净买额 {net_txt}；{r.get('interpret', '')}"
+        )
+    return "\n".join(lines)[:1200]
+
+
+_CONCEPT_LOCK = threading.Lock()
+_CONCEPT_FETCHING = {"flag": False}
+
+
+def _load_concept_cache() -> dict:
+    try:
+        data = json.loads(CONCEPT_CACHE_FILE.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("fetched_ts") or 0) < 7 * 86400:
+            m = data.get("map") or {}
+            return m if isinstance(m, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def ensure_concept_map_async() -> None:
+    """若概念板块映射缓存缺失/过旧，后台用新浪概念成分构建 代码→概念列表。"""
+    if _load_concept_cache():
+        return
+    with _CONCEPT_LOCK:
+        if _CONCEPT_FETCHING["flag"]:
+            return
+        _CONCEPT_FETCHING["flag"] = True
+
+    def worker():
+        try:
+            mapping = {}
+            labels = []
+            lb_to_name = {}
+            try:
+                spot = _call_with_timeout(
+                    lambda: ak.stock_sector_spot(indicator="概念"), 25, None
+                )
+                if spot is not None and not spot.empty and "label" in spot.columns:
+                    labels = [str(x) for x in spot["label"].tolist()]
+                    if "板块" in spot.columns:
+                        lb_to_name = dict(
+                            zip(spot["label"].astype(str), spot["板块"].astype(str))
+                        )
+            except Exception:
+                labels = []
+            for lb in labels:
+                try:
+                    d = _call_with_timeout(
+                        lambda lb=lb: ak.stock_sector_detail(sector=lb), 10, None
+                    )
+                    if d is None or d.empty:
+                        continue
+                    cname = lb_to_name.get(lb, lb)
+                    for _, r in d.iterrows():
+                        code = str(r.get("code") or "").strip().zfill(6)
+                        if not code or code == "000000":
+                            continue
+                        lst = mapping.setdefault(code, [])
+                        if cname not in lst and len(lst) < 15:
+                            lst.append(cname)
+                except Exception:
+                    continue
+            if mapping:
+                try:
+                    tmp = CONCEPT_CACHE_FILE.with_suffix(".tmp")
+                    tmp.write_text(
+                        json.dumps(
+                            {"fetched_ts": time.time(), "map": mapping},
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp, CONCEPT_CACHE_FILE)
+                except Exception:
+                    pass
+        finally:
+            with _CONCEPT_LOCK:
+                _CONCEPT_FETCHING["flag"] = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def get_stock_concepts(code: str, limit: int = 8) -> list:
+    mapping = _load_concept_cache()
+    lst = mapping.get(str(code).strip().zfill(6))
+    if isinstance(lst, list):
+        return [str(x) for x in lst[:limit]]
+    return []
+
+
+# ---------------------------------------------------------------- 阶段P2：融资融券
+
+_MARGIN_LOCK = threading.Lock()
+_MARGIN_FETCHING = {"flag": False}
+_MARGIN_FAIL_TS = {"ts": 0.0}
+
+
+def _recent_weekdays(n: int) -> list[str]:
+    days = []
+    d = dt.date.today()
+    while len(days) < n:
+        if d.weekday() < 5:
+            days.append(d.strftime("%Y%m%d"))
+        d -= dt.timedelta(days=1)
+    return days
+
+
+def _load_margin_cache() -> dict:
+    try:
+        data = json.loads(MARGIN_CACHE_FILE.read_text(encoding="utf-8"))
+        if time.time() - float(data.get("fetched_ts") or 0) < 21600:
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _fetch_margin_snapshot(date_str: str) -> dict:
+    """抓取某日两市融资融券明细，返回 {code: {fin, buy, rq}}。"""
+    sse = _call_with_timeout(
+        lambda: ak.stock_margin_detail_sse(date=date_str), 15, None
+    )
+    szse = _call_with_timeout(
+        lambda: ak.stock_margin_detail_szse(date=date_str), 15, None
+    )
+
+    def _num(v):
+        try:
+            f = float(v)
+            return f if f == f else None
+        except Exception:
+            return None
+
+    out = {}
+    if sse is not None and not sse.empty:
+        for _, r in sse.iterrows():
+            code = str(r.get("标的证券代码") or "").strip().zfill(6)
+            if not code or code == "000000":
+                continue
+            out[code] = {
+                "fin": _num(r.get("融资余额")),
+                "buy": _num(r.get("融资买入额")),
+                "rq": None,  # 上交所明细无融券余额
+            }
+    if szse is not None and not szse.empty:
+        for _, r in szse.iterrows():
+            code = str(r.get("证券代码") or "").strip().zfill(6)
+            if not code or code == "000000":
+                continue
+            out[code] = {
+                "fin": _num(r.get("融资余额")),
+                "buy": _num(r.get("融资买入额")),
+                "rq": _num(r.get("融券余额")),
+            }
+    return out
+
+
+def ensure_margin_cache_async() -> None:
+    """若融资融券缓存缺失/过旧，后台抓取最近两个有数据交易日的两市明细。"""
+    if _load_margin_cache():
+        return
+    if time.time() - float(_MARGIN_FAIL_TS.get("ts", 0) or 0) < 600:
+        return
+    with _MARGIN_LOCK:
+        if _MARGIN_FETCHING["flag"]:
+            return
+        _MARGIN_FETCHING["flag"] = True
+
+    def worker():
+        try:
+            snaps = []
+            for date_str in _recent_weekdays(10):
+                snap = _fetch_margin_snapshot(date_str)
+                if snap:
+                    snaps.append((date_str, snap))
+                    if len(snaps) >= 2:
+                        break
+            if not snaps:
+                _MARGIN_FAIL_TS["ts"] = time.time()
+                return
+            latest_date, latest = snaps[0]
+            prev_date, prev = snaps[1] if len(snaps) > 1 else ("", {})
+            data = {
+                "fetched_ts": time.time(),
+                "date": latest_date,
+                "prev_date": prev_date,
+                "latest": {
+                    k: [v.get("fin"), v.get("buy"), v.get("rq")]
+                    for k, v in latest.items()
+                },
+                "prev_fin": {k: v.get("fin") for k, v in prev.items()},
+            }
+            try:
+                tmp = MARGIN_CACHE_FILE.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps(data, ensure_ascii=False), encoding="utf-8"
+                )
+                os.replace(tmp, MARGIN_CACHE_FILE)
+            except Exception:
+                pass
+        finally:
+            with _MARGIN_LOCK:
+                _MARGIN_FETCHING["flag"] = False
+
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def get_margin_info(code: str) -> dict:
+    cache = _load_margin_cache()
+    code = str(code).strip().zfill(6)
+    vals = (cache.get("latest") or {}).get(code)
+    if not isinstance(vals, list) or not vals:
+        return {}
+    fin = vals[0] if len(vals) > 0 else None
+    buy = vals[1] if len(vals) > 1 else None
+    rq = vals[2] if len(vals) > 2 else None
+    prev_fin = (cache.get("prev_fin") or {}).get(code)
+    return {
+        "date": cache.get("date"),
+        "prev_date": cache.get("prev_date"),
+        "fin_balance": fin,
+        "fin_buy": buy,
+        "rq_balance": rq,
+        "fin_balance_prev": prev_fin,
+    }
+
+
+def build_margin_text(code: str, name: str = "") -> str:
+    try:
+        ensure_margin_cache_async()
+    except Exception:
+        pass
+    info = get_margin_info(code)
+    head = f"【融资融券（{name or code}）】"
+    if not info:
+        if not MARGIN_CACHE_FILE.exists():
+            return head + "\n融资融券缓存准备中，暂无数据。"
+        return head + "\n暂无该股融资融券数据。"
+
+    def _yi(v):
+        try:
+            return f"{float(v) / 1e8:.2f}亿" if v is not None else "--"
+        except Exception:
+            return "--"
+
+    fin = info.get("fin_balance")
+    prev = info.get("fin_balance_prev")
+    buy = info.get("fin_buy")
+    rq = info.get("rq_balance")
+    txt = f"截至 {info.get('date') or '--'}：融资余额 {_yi(fin)}"
+    try:
+        if fin is not None and prev is not None and float(prev) > 0:
+            chg = float(fin) - float(prev)
+            pct = chg / float(prev) * 100
+            txt += f"（较前日 {chg / 1e8:+.2f}亿，{pct:+.2f}%）"
+    except Exception:
+        pass
+    if buy is not None:
+        txt += f"，融资买入额 {_yi(buy)}"
+    if rq is not None:
+        txt += f"，融券余额 {_yi(rq)}"
+    return head + "\n- " + txt
