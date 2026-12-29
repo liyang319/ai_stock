@@ -3579,18 +3579,21 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 )
                 for c in selected
             ]
+            references = []
             if _ai_use_news():
                 try:
+                    news_context.prefetch_caches()
                     market_text = (
-                        market_text + "\n\n" + news_context.build_global_flash_text()
+                        market_text + "\n\n" + news_context.build_market_news_text()
                     )
                     stock_texts = [
-                        news_context.build_stock_news_text(c, name_map.get(c, c))
+                        news_context.build_stock_context(c, name_map.get(c, c))
                         + "\n\n" + txt
                         for c, txt in zip(selected, stock_texts)
                     ]
+                    references = news_context.collect_references(selected, name_map)
                 except Exception:
-                    pass  # 资讯失败不影响原有分析
+                    references = []  # 资讯失败不影响原有分析
             prompt = _build_ai_prompt(market_text, stock_texts)
             result = _call_deepseek(api_key, prompt)
             job = _read_ai_job()
@@ -3599,6 +3602,7 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                     "status": "done",
                     "result": result,
                     "error": "",
+                    "references": references,
                     "finished_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 })
                 _write_ai_job(job)
@@ -3645,14 +3649,32 @@ def _poll_ai_job() -> None:
 def _render_ai_result(job: dict) -> None:
     st.subheader("分析结果")
     selected = job.get("selected") or []
+    references = job.get("references") or []
     meta = []
     if selected:
         meta.append("股票：" + "、".join(selected))
     if job.get("finished_at"):
         meta.append("完成于 " + str(job["finished_at"]))
+    if references:
+        counts = {}
+        for r in references:
+            k = r.get("kind", "资讯")
+            counts[k] = counts.get(k, 0) + 1
+        meta.append("已结合资讯：" + "、".join(f"{k} {v} 条" for k, v in counts.items()))
     if meta:
         st.caption("　·　".join(meta))
     st.markdown(job.get("result") or "")
+    if references:
+        with st.expander(f"参考资讯来源（{len(references)} 条）", expanded=False):
+            for r in references:
+                kind = r.get("kind", "")
+                code = r.get("code", "")
+                title = r.get("title", "")
+                when = r.get("time", "")
+                source = r.get("source", "")
+                code_txt = f"[{code}] " if code else ""
+                src_txt = f"（{source}）" if source else ""
+                st.markdown(f"- **{kind}** {code_txt}[{when}] {title}{src_txt}")
 
 
 def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
@@ -3829,8 +3851,9 @@ def _build_ai_prompt(market_text: str, stock_texts: list[str]) -> str:
         "再列 2-3 条依据（技术面、量能、资金面）。\n"
         "2. 指出关键支撑/压力或风险点。\n"
         "3. 结合大盘与板块环境综合判断。\n"
-        "4. 如提供了【个股/行业新闻】【宏观与突发事件快讯】，请结合其分析并标注日期/来源，"
-        "严格区分确定事实与传闻，不得编造未提供的信息。\n"
+        "4. 如提供了【公司公告】【个股/行业新闻】【宏观与突发事件快讯】【行业与事件影响】，"
+        "请结合其分析并标注日期/来源，严格区分确定事实与传闻、直接与间接影响，"
+        "不得编造未提供的信息。\n"
         "5. 最后声明：仅供参考，不构成投资建议。\n\n"
         "【大盘与市场】\n" + market_text + "\n\n"
         "【自选股数据】\n" + "\n\n".join(stock_texts)
@@ -3929,8 +3952,9 @@ def _build_ai_advice_prompt(market_text: str, stock_texts: list[str],
         '{"股票代码": {"action": "买|卖|持有|观望", "confidence": 0.0到1.0的小数, '
         '"reason": "简明理由"}}\n'
         "必须覆盖这些代码：" + "、".join(codes) + "\n"
-        "如提供了【个股/行业新闻】【宏观与突发事件快讯】，请结合其判断并简要注明依据，"
-        "区分确定事实与传闻，不得编造未提供的信息。\n\n"
+        "如提供了【公司公告】【个股/行业新闻】【宏观与突发事件快讯】【行业与事件影响】，"
+        "请结合其判断并简要注明依据，区分确定事实与传闻、直接与间接影响，"
+        "不得编造未提供的信息。\n\n"
         "【大盘与市场】\n" + market_text + "\n\n"
         "【自选股数据】\n" + "\n\n".join(stock_texts)
     )
@@ -3980,18 +4004,21 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 )
                 for c in codes
             ]
+            references = []
             if _ai_use_news():
                 try:
+                    news_context.prefetch_caches()
                     market_text = (
-                        market_text + "\n\n" + news_context.build_global_flash_text()
+                        market_text + "\n\n" + news_context.build_market_news_text()
                     )
                     stock_texts = [
-                        news_context.build_stock_news_text(c, names.get(c, c))
+                        news_context.build_stock_context(c, names.get(c, c))
                         + "\n\n" + txt
                         for c, txt in zip(codes, stock_texts)
                     ]
+                    references = news_context.collect_references(codes, names)
                 except Exception:
-                    pass  # 资讯失败不影响原有建议
+                    references = []  # 资讯失败不影响原有建议
             prompt = _build_ai_advice_prompt(market_text, stock_texts, codes)
             text = _call_deepseek(
                 api_key, prompt, json_mode=True,
@@ -4003,6 +4030,7 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 "generated_ts": time.time(),
                 "date": date_str,
                 "advice": advice,
+                "references": references,
                 "error": "" if advice else "解析失败或无有效建议",
             })
         except Exception as exc:
@@ -4074,6 +4102,11 @@ def _maybe_request_ai_advice(watch_snapshot: dict, idx_snapshot: dict) -> None:
 def page_ai() -> None:
     st.title("🤖 AI 分析")
     _bootstrap_state()
+    if _ai_use_news():
+        try:
+            news_context.prefetch_caches()  # 后台预热当日公告与行业映射
+        except Exception:
+            pass
 
     if "deepseek_api_key" not in st.session_state:
         st.session_state["deepseek_api_key"] = (
@@ -4111,7 +4144,7 @@ def page_ai() -> None:
             value=float(saved_conf), step=0.05, format="%.2f", key="ai_conf_input",
         )
         use_news_val = st.checkbox(
-            "结合个股新闻与宏观/突发事件快讯（阶段1）",
+            "结合个股新闻与宏观/突发事件快讯",
             value=_ai_use_news(),
             key="ai_use_news_input",
             help=(
