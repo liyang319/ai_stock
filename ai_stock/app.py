@@ -6475,7 +6475,10 @@ def _render_latest_ai_advice(name_map: dict) -> None:
         except Exception:
             return "--"
 
-    rows = []
+    def _esc_cell(v) -> str:
+        return html.escape(str(v)).replace("\n", "<br>")
+
+    body_rows = []
     for code, item in advice.items():
         if not isinstance(item, dict):
             continue
@@ -6494,21 +6497,59 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             ev_txt = "；".join(str(x) for x in ev) or "--"
         else:
             ev_txt = str(ev or "--")
-        rows.append({
-            "代码": str(code),
-            "名称": name_map.get(str(code)) or name_map.get(code) or "",
-            "方向": item.get("action") or "--",
-            "置信度": conf_txt,
-            "周期": item.get("horizon") or "--",
-            "支撑": _fmt_price(item.get("support")),
-            "压力": _fmt_price(item.get("resistance")),
-            "止损/失效": _fmt_price(item.get("stop_loss")),
-            "风险标记": rf_txt,
-            "依据": ev_txt,
-            "理由": str(item.get("reason") or ""),
-        })
-    if not rows:
+        action = str(item.get("action") or "--")
+        action_color = (
+            UP_COLOR if action == "买"
+            else DOWN_COLOR if action == "卖" else "#6b7280"
+        )
+        name = name_map.get(str(code)) or name_map.get(code) or ""
+        price_html = (
+            f"支撑 {_fmt_price(item.get('support'))}<br>"
+            f"压力 {_fmt_price(item.get('resistance'))}<br>"
+            f"止损/失效 {_fmt_price(item.get('stop_loss'))}"
+        )
+        body_rows.append(
+            "<tr>"
+            f"<td><div style='font-weight:600'>{_esc_cell(code)}</div>"
+            f"<div style='color:#6b7280;font-size:0.8rem'>{_esc_cell(name)}</div></td>"
+            f"<td style='text-align:center;color:{action_color};font-weight:600'>"
+            f"{_esc_cell(action)}</td>"
+            f"<td style='text-align:center'>{_esc_cell(conf_txt)}</td>"
+            f"<td style='text-align:center'>{_esc_cell(item.get('horizon') or '--')}</td>"
+            f"<td>{price_html}</td>"
+            f"<td>{_esc_cell(rf_txt)}</td>"
+            f"<td>{_esc_cell(ev_txt)}</td>"
+            f"<td>{_esc_cell(str(item.get('reason') or '--'))}</td>"
+            "</tr>"
+        )
+    if not body_rows:
         return
+
+    table_html = (
+        "<style>"
+        ".ai-advice-wrap{width:100%;}"
+        ".ai-advice-table{width:100%;border-collapse:collapse;table-layout:fixed;"
+        "font-size:0.86rem;line-height:1.5;}"
+        ".ai-advice-table th,.ai-advice-table td{border:1px solid #e5e7eb;"
+        "padding:6px 8px;vertical-align:top;text-align:left;"
+        "white-space:normal;word-break:break-word;overflow-wrap:anywhere;}"
+        ".ai-advice-table th{background:#f3f4f6;color:#374151;font-weight:600;}"
+        "</style>"
+        "<div class='ai-advice-wrap'>"
+        "<table class='ai-advice-table'>"
+        "<colgroup>"
+        "<col style='width:11%'><col style='width:6%'><col style='width:7%'>"
+        "<col style='width:6%'><col style='width:14%'><col style='width:13%'>"
+        "<col style='width:22%'><col style='width:21%'>"
+        "</colgroup>"
+        "<thead><tr>"
+        "<th>股票</th><th>方向</th><th>置信度</th><th>周期</th>"
+        "<th>关键价位</th><th>风险标记</th><th>依据</th><th>理由</th>"
+        "</tr></thead><tbody>"
+        + "".join(body_rows)
+        + "</tbody></table></div>"
+    )
+
     with st.container(border=True):
         st.subheader("最近一次 AI建议")
         cap = f"生成时间：{signals.get('generated_at') or '--'}"
@@ -6524,7 +6565,7 @@ def _render_latest_ai_advice(name_map: dict) -> None:
         if signals.get("error"):
             cap += f" · 提示：{signals.get('error')}"
         st.caption(cap)
-        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+        st.markdown(table_html, unsafe_allow_html=True)
         refs = signals.get("references") or []
         if refs:
             st.caption(f"参考资讯 {len(refs)} 条")
