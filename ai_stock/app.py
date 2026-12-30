@@ -1593,6 +1593,85 @@ def get_bj_breadth():
     }
 
 
+@st.cache_data(ttl=60, show_spinner=False)
+def get_market_amount_same_time() -> dict | None:
+    """沪深京成交额与昨日同一时刻对比（分钟成交额：上证指数+深证综指+北证50）。"""
+    today_str = dt.date.today().strftime("%Y-%m-%d")
+    symbols = ("sh000001", "sz399106", "bj899050")
+    frames = {}
+    for sym in symbols:
+        df = _call_with_timeout(
+            lambda s=sym: ak.stock_zh_a_minute(symbol=s, period="1", adjust=""),
+            8,
+            None,
+            source="index_minute",
+        )
+        if df is None or df.empty:
+            if sym in ("sh000001", "sz399106"):
+                return None
+            continue
+        try:
+            d = df.copy()
+            d["_dt"] = pd.to_datetime(d.get("day"), errors="coerce")
+            d = d.dropna(subset=["_dt"])
+            if d.empty:
+                if sym in ("sh000001", "sz399106"):
+                    return None
+                continue
+            d["_date"] = d["_dt"].dt.strftime("%Y-%m-%d")
+            d["_hm"] = d["_dt"].dt.strftime("%H:%M")
+            d["_amt"] = pd.to_numeric(d.get("amount"), errors="coerce").fillna(0.0)
+            frames[sym] = d
+        except Exception:
+            if sym in ("sh000001", "sz399106"):
+                return None
+            continue
+    if "sh000001" not in frames or "sz399106" not in frames:
+        return None
+
+    # 以各指数今日最新分钟的最早值作为统一截止时刻（如 11:30 午间 / 15:00 收盘）
+    cutoffs = []
+    for d in frames.values():
+        t = d[d["_date"] == today_str]
+        if not t.empty:
+            cutoffs.append(str(t["_hm"].max()))
+    if not cutoffs:
+        return None
+    cutoff = min(cutoffs)
+
+    total_today = 0.0
+    total_prev = 0.0
+    prev_dates = []
+    ok_count = 0
+    for sym, d in frames.items():
+        days = sorted(d["_date"].unique())
+        prev_days = [x for x in days if x < today_str]
+        if not prev_days:
+            continue
+        prev_date = prev_days[-1]
+        today_sub = d[(d["_date"] == today_str) & (d["_hm"] <= cutoff)]
+        prev_sub = d[(d["_date"] == prev_date) & (d["_hm"] <= cutoff)]
+        if today_sub.empty or prev_sub.empty:
+            continue
+        total_today += float(today_sub["_amt"].sum())
+        total_prev += float(prev_sub["_amt"].sum())
+        prev_dates.append(prev_date)
+        ok_count += 1
+    if ok_count < 2 or total_prev <= 0 or total_today <= 0:
+        return None
+    diff = total_today - total_prev
+    return {
+        "today_amount": total_today,
+        "prev_amount": total_prev,
+        "diff": diff,
+        "pct": diff / total_prev * 100,
+        "cutoff": cutoff,
+        "prev_date": (
+            max(set(prev_dates), key=prev_dates.count) if prev_dates else ""
+        ),
+    }
+
+
 def collect_index_snapshot() -> dict:
     errors = []
     try:
@@ -1717,6 +1796,14 @@ def collect_index_snapshot() -> dict:
     except Exception as exc:
         errors.append(f"市场资金流获取失败：{exc}")
 
+    # 较昨日此时：用指数分钟成交额对比昨日同一时刻
+    market_amount_same_time = None
+    if market_amount is not None:
+        try:
+            market_amount_same_time = get_market_amount_same_time()
+        except Exception:
+            market_amount_same_time = None
+
     hsgt = None
     try:
         summary = get_hsgt_summary()
@@ -1777,6 +1864,7 @@ def collect_index_snapshot() -> dict:
         "market_amount_vs_ma5": market_amount_vs_ma5,
         "market_amount_vs_ma20": market_amount_vs_ma20,
         "market_amount_pct20": market_amount_pct20,
+        "market_amount_same_time": market_amount_same_time,
         "market_amount_sh": market_amount_sh,
         "market_amount_sz": market_amount_sz,
         "market_amount_bj": market_amount_bj,
@@ -2511,7 +2599,8 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
                           market_amount_sz, market_amount_bj, market_amount_delta,
                           market_amount_vs_ma5, market_amount_vs_ma20,
                           flow_agg, breadth_source: str, hsgt, main_flow,
-                          limit_stats: dict | None = None) -> None:
+                          limit_stats: dict | None = None,
+                          market_amount_same_time: dict | None = None) -> None:
     up, down, flat = breadth["up"], breadth["down"], breadth["flat"]
     total = breadth["total"] or 1
     up_w = up / total * 100
@@ -2609,6 +2698,25 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
         "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>合计 "
         f"<span style='color:#333;font-weight:600'>{amount_txt}</span></span>"
     )
+    if market_amount_same_time and market_amount_same_time.get("pct") is not None:
+        same = market_amount_same_time
+        same_diff = same.get("diff")
+        same_pct = same.get("pct")
+        same_color = (
+            UP_COLOR if (same_diff or 0) > 0
+            else DOWN_COLOR if (same_diff or 0) < 0 else FLAT_COLOR
+        )
+        prev_txt = (
+            fmt_amount(same.get("prev_amount"))
+            if same.get("prev_amount") else "--"
+        )
+        amount_parts.append(
+            "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>较昨日此时 "
+            f"<span style='color:{same_color};font-weight:600'>{same_pct:+.1f}%</span>"
+            f"<span style='color:#999;font-size:0.78rem'>"
+            f"（{fmt_amount(same_diff, signed=True)}；昨日同期 {prev_txt}；"
+            f"截至 {same.get('cutoff') or '--'}）</span></span>"
+        )
     if market_amount_delta is not None:
         delta_color = (
             UP_COLOR if market_amount_delta > 0
@@ -2819,6 +2927,7 @@ def render_index_panel() -> None:
             snapshot.get("hsgt"),
             snapshot.get("main_flow"),
             snapshot.get("limit_stats"),
+            snapshot.get("market_amount_same_time"),
         )
 
     errors = snapshot.get("errors") or []
@@ -5070,6 +5179,12 @@ def _market_ai_context(snapshot: dict) -> str:
         pct20 = snapshot.get("market_amount_pct20")
         if pct20 is not None:
             s += f"，近20日分位 {pct20:.0f}%"
+        same = snapshot.get("market_amount_same_time")
+        if same and same.get("pct") is not None:
+            s += (
+                f"，较昨日此时 {same['pct']:+.1f}%"
+                f"（截至 {same.get('cutoff', '--')}）"
+            )
         lines.append(s)
     ls = snapshot.get("limit_stats")
     if ls:
@@ -6862,6 +6977,7 @@ def page_help() -> None:
 **市场成交额**
 - 沪市 = 上证指数成交额；深市 = 深证综指（或深证成指）成交额；北交所 = 北交所成交额；合计 = 三者之和。
 - 较前日：今日总成交额 − 本地记录的上一交易日总成交额（绝对增减量）。
+- 较昨日此时：用上证指数+深证综指+北证50的1分钟成交额，分别汇总「今日截至最新分钟」与「昨日同一时刻（如11:30/14:15/15:00）」的累计成交额，显示涨跌百分比、差额、昨日同期值与截止时刻；盘中对比昨日全天会失真，该项用于同日同时段更公平的放量/缩量比较。
 - 较5日均 / 较20日均：(今日总成交额 ÷ 前5/20个记录日平均总成交额 − 1) × 100%。
 - 反映：市场资金活跃度、放量/缩量。
 - 参考阈值：较前日/较均量 ±5% 内视为平稳，≥ +10% 明显放量，≤ -10% 明显缩量（经验值）。
