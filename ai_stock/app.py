@@ -696,6 +696,48 @@ def get_limit_stats() -> dict | None:
     except Exception:
         pass
 
+    def _pool_detail(df):
+        out = {}
+        if df is None or df.empty:
+            return out
+        for _, r in df.iterrows():
+            c = str(r.get("代码") or "").strip().zfill(6)
+            if not c or c == "000000":
+                continue
+            detail = {}
+
+            def _num(*keys):
+                for k in keys:
+                    if k in r.index:
+                        val = r.get(k)
+                        if val is not None and str(val) not in ("", "nan", "None"):
+                            try:
+                                return float(val)
+                            except Exception:
+                                pass
+                return None
+
+            board = _num("连板数", "昨日连板数")
+            seal = _num("封板资金")
+            bt = _num("炸板次数")
+            pct_v = _num("涨跌幅")
+            if board is not None:
+                detail["board"] = int(board)
+            if seal is not None:
+                detail["seal"] = seal
+            if bt is not None:
+                detail["broken_times"] = int(bt)
+            if pct_v is not None:
+                detail["pct"] = pct_v
+            stats_v = r.get("涨停统计") if "涨停统计" in r.index else None
+            if stats_v is not None and str(stats_v) not in ("", "nan", "None"):
+                detail["stats"] = str(stats_v)
+            ind_v = r.get("所属行业") if "所属行业" in r.index else None
+            if ind_v is not None and str(ind_v) not in ("", "nan", "None"):
+                detail["industry"] = str(ind_v)
+            out[c] = detail
+        return out
+
     return {
         "limit_up": limit_up,
         "limit_down": limit_down,
@@ -705,6 +747,9 @@ def get_limit_stats() -> dict | None:
         "promote_ratio": promote_ratio,
         "prev_limit_up_count": prev_count,
         "prev_limit_up_avg_chg": prev_avg_chg,
+        "zt_detail": _pool_detail(zt),
+        "zb_detail": _pool_detail(zb),
+        "dt_detail": _pool_detail(dt_pool),
     }
 
 
@@ -3690,7 +3735,7 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 )
                 prev5_map[c] = sum(vols) / len(vols) if vols else None
                 prev_day_map[c] = vols[0] if vols else None
-            market_text = _market_ai_context(snap)
+            market_text = _time_context_text() + "\n\n" + _market_ai_context(snap)
             stock_texts = []
             for c in selected:
                 nm = name_map.get(c, c)
@@ -3698,6 +3743,7 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                     lambda c=c, nm=nm: _stock_ai_context(
                         c, nm, spot, flow,
                         cap_map, main_map, prev5_map, prev_day_map, val_map,
+                        limit_stats=snap.get("limit_stats"),
                     ),
                     30,
                     f"### {c} {nm}\n（行情上下文获取超时）",
@@ -3948,10 +3994,46 @@ def _industry_bench_changes(industry: str):
     )
 
 
+def _trading_phase_label(now=None) -> str:
+    """当前交易阶段描述（用于提示词，帮助模型理解数据时效）。"""
+    now = now or dt.datetime.now()
+    if now.weekday() >= 5:
+        return "休市（周末）"
+    t = now.time()
+    if t < dt.time(9, 15):
+        return "盘前（未开盘）"
+    if t < dt.time(9, 30):
+        return "集合竞价"
+    if t < dt.time(11, 30):
+        return "连续竞价（上午）"
+    if t < dt.time(13, 0):
+        return "午间休市"
+    if t < dt.time(14, 57):
+        return "连续竞价（下午）"
+    if t < dt.time(15, 0):
+        return "尾盘集合竞价"
+    return "已收盘"
+
+
+def _time_context_text() -> str:
+    now = dt.datetime.now()
+    return (
+        "【时间与数据说明】\n"
+        f"- 当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}"
+        f"（交易阶段：{_trading_phase_label(now)}）；"
+        "实时行情为上述时间附近抓取，日K/财务/公告/龙虎榜/融资融券为截至当前可获得的最新数据。\n"
+        "- 若某项数据标注为「缺失」「缓存准备中」「--」或显示超时降级，视为不可用，"
+        "不要臆测；关键数据缺失时应降低置信度或倾向持有/观望。\n"
+        "- 盘中日K为未收盘数据，引用时需说明其时效性。"
+    )
+
+
 def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
-                      prev5_map, prev_day_map, valuation_map=None) -> str:
+                      prev5_map, prev_day_map, valuation_map=None,
+                      limit_stats=None) -> str:
     """组织单只股票的分析素材（实时/量能/资金/技术/估值/策略共识/相对强弱）。"""
     lines = [f"### {code} {name}"]
+    missing = []
     row = spot[spot["代码"] == code] if not spot.empty else spot.iloc[0:0]
     flow_row = flow[flow["代码"] == code] if not flow.empty else flow.iloc[0:0]
 
@@ -4006,32 +4088,84 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
     lines.append(
         f"- 估值：总市值 {fmt_market_cap(cap)}，PE(TTM) {f(pe_v, 2)}，PB {f(pb_v, 2)}"
     )
+    if price is None:
+        missing.append("实时行情")
+    if main_net is None:
+        missing.append("主力净流入")
+    if pe_v is None and pb_v is None:
+        missing.append("估值(PE/PB)")
 
-    # P2 新数据源：基本面财务 / 龙虎榜 / 概念板块
+    # 今日涨跌停状态（来自涨停/炸板/跌停池细节）
     try:
-        lines.append(news_context.build_financial_text(code, name).replace("\n", " "))
+        ls = limit_stats or {}
+        c6 = str(code).strip().zfill(6)
+        status, detail = None, None
+        for key, label in (
+            ("zt_detail", "今日涨停"),
+            ("zb_detail", "今日炸板"),
+            ("dt_detail", "今日跌停"),
+        ):
+            dd = (ls.get(key) or {}).get(c6)
+            if dd is not None:
+                status, detail = label, dd
+                break
+        if detail is not None:
+            parts = [status]
+            if detail.get("board"):
+                parts.append(f"{detail['board']}连板")
+            if detail.get("seal") is not None:
+                try:
+                    parts.append(f"封板资金 {float(detail['seal']) / 1e8:.2f}亿")
+                except Exception:
+                    pass
+            if detail.get("broken_times") is not None:
+                parts.append(f"炸板 {detail['broken_times']} 次")
+            if detail.get("stats"):
+                parts.append(f"涨停统计 {detail['stats']}")
+            if detail.get("industry"):
+                parts.append(f"行业 {detail['industry']}")
+            lines.append("- 今日涨跌停状态：" + "，".join(parts))
     except Exception:
         pass
+
+    # P2 新数据源：基本面财务 / 龙虎榜 / 融资融券 / 概念板块
     try:
-        lines.append(news_context.build_lhb_text(code, name).replace("\n", " "))
+        fin_txt = news_context.build_financial_text(code, name).replace("\n", " ")
+        lines.append(fin_txt)
+        if "暂无可用财务数据" in fin_txt:
+            missing.append("财务")
     except Exception:
-        pass
+        missing.append("财务")
     try:
-        lines.append(news_context.build_margin_text(code, name).replace("\n", " "))
+        lhb_txt = news_context.build_lhb_text(code, name).replace("\n", " ")
+        lines.append(lhb_txt)
+        if "准备中" in lhb_txt:
+            missing.append("龙虎榜")
     except Exception:
-        pass
+        missing.append("龙虎榜")
+    try:
+        mg_txt = news_context.build_margin_text(code, name).replace("\n", " ")
+        lines.append(mg_txt)
+        if "准备中" in mg_txt or "暂无该股融资融券数据" in mg_txt:
+            missing.append("融资融券")
+    except Exception:
+        missing.append("融资融券")
     try:
         concepts = news_context.get_stock_concepts(code)
         if concepts:
             lines.append("- 概念板块：" + "、".join(concepts))
+        else:
+            missing.append("概念板块")
     except Exception:
-        pass
+        missing.append("概念板块")
 
     try:
         today = dt.date.today()
         start = (today - dt.timedelta(days=120)).strftime("%Y%m%d")
         end = today.strftime("%Y%m%d")
         daily = get_kline(code, "daily", start, end)
+        if daily is None or daily.empty:
+            missing.append("日K数据")
         if daily is not None and not daily.empty:
             daily = daily.sort_values("日期").reset_index(drop=True)
             close = pd.to_numeric(daily["收盘"], errors="coerce")
@@ -4045,8 +4179,13 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
                 return None
 
             ma_txt = "，".join(f"MA{n} {f(last_ma(n))}" for n in (5, 10, 20, 60))
+            try:
+                last_k_date = pd.to_datetime(daily["日期"]).iloc[-1].strftime("%Y-%m-%d")
+            except Exception:
+                last_k_date = "--"
             lines.append(
-                f"- 日K技术：{ma_txt}；近5日 {fp(chg(5))}，近20日 {fp(chg(20))}"
+                f"- 日K技术（截至 {last_k_date}）：{ma_txt}；"
+                f"近5日 {fp(chg(5))}，近20日 {fp(chg(20))}"
             )
             last_close = to_float(close.iloc[-1])
 
@@ -4210,7 +4349,9 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
                 tail5.append(f"{d} 收{f(c)}({fp(cp)}) 量{f(to_float(r['成交量']), 0)}")
             lines.append("- 近5个交易日：" + "；".join(tail5))
     except Exception:
-        pass
+        missing.append("日K数据")
+    if missing:
+        lines.append("- 数据缺失/降级：" + "、".join(dict.fromkeys(missing)))
     return "\n".join(lines)
 
 
@@ -4409,6 +4550,32 @@ def _market_ai_context(snapshot: dict) -> str:
         )
     except Exception:
         pass
+    try:
+        miss = []
+        bd = snapshot.get("breadth") or {}
+        if not (bd.get("total") or 0):
+            miss.append("涨跌家数")
+        if snapshot.get("market_amount") is None:
+            miss.append("市场成交额")
+        if not snapshot.get("limit_stats"):
+            miss.append("涨跌停池")
+        sr = snapshot.get("sector_rank")
+        if sr is None or getattr(sr, "empty", True):
+            miss.append("板块排行")
+        if not snapshot.get("main_flow"):
+            miss.append("主力资金")
+        for key, label in (
+            ("global_spot", "全球指数"),
+            ("hk_index_spot", "港股指数"),
+            ("commodity_spot", "主要物资"),
+        ):
+            v = snapshot.get(key)
+            if v is None or getattr(v, "empty", True):
+                miss.append(label)
+        if miss:
+            lines.append("- 数据缺失/降级：" + "、".join(dict.fromkeys(miss)))
+    except Exception:
+        pass
     return "\n".join(lines)
 
 
@@ -4416,13 +4583,16 @@ def _build_ai_prompt(market_text: str, stock_texts: list[str]) -> str:
     return (
         "请基于以下 A 股行情数据，对所给自选股逐一做客观分析并给出操作建议。\n"
         "要求：\n"
-        "1. 每只股票单独成段，先给出明确结论（加仓/持有/减仓/观望 之一），"
-        "再列 2-3 条依据（技术面、量能、资金面）。\n"
-        "2. 指出关键支撑/压力或风险点。\n"
-        "3. 结合大盘与板块环境综合判断。\n"
+        "1. 每只股票使用统一结构：\n"
+        "   - 结论：加仓/持有/减仓/观望 之一；置信度（0-1，按证据清单：趋势/量能/资金/"
+        "相对强弱/事件催化/风险项逐项权衡）；适用周期（T+1/T+3/T+5）\n"
+        "   - 依据：2-4 条，必须引用给定数据并带数值，不得编造未提供的信息\n"
+        "   - 关键价位：支撑、压力、失效/止损条件\n"
+        "   - 风险点与风险标记（立案/减持/解禁/业绩预亏/ST/连续涨停高位/数据缺失等）\n"
+        "2. 关键数据缺失/缓存准备中时，必须明确说明并降低置信度或倾向持有/观望，不得臆测。\n"
+        "3. 结合当前时间与交易阶段（盘中/尾盘/收盘后）判断；盘中日K未收盘需注明。\n"
         "4. 如提供了【公司公告】【个股/行业新闻】【宏观与突发事件快讯】【行业与事件影响】，"
-        "请结合其分析并标注日期/来源，严格区分确定事实与传闻、直接与间接影响，"
-        "不得编造未提供的信息。\n"
+        "请结合其分析并标注日期/来源，严格区分确定事实与传闻、直接与间接影响。\n"
         "5. 最后声明：仅供参考，不构成投资建议。\n\n"
         "【大盘与市场】\n" + market_text + "\n\n"
         "【自选股数据】\n" + "\n\n".join(stock_texts)
@@ -4436,9 +4606,12 @@ def _build_ai_review_prompt(market_text: str, stock_texts: list[str],
         "你是一名审校分析师。下面是【原始行情数据】和【第一阶段分析结论】。\n"
         "请做第二阶段复核：\n"
         "1. 核对第一阶段结论与数据是否一致（数值、涨跌、估值、技术指标、公告/新闻引用）。\n"
-        "2. 指出明显错误、过度推断、前后矛盾或遗漏的关键风险点（如无问题请明确说明）。\n"
-        "3. 对每只股票给出最终复核意见：维持/修正结论，并给出调整后的置信度（高/中/低）。\n"
-        "4. 不得引入原始数据中不存在的新事实；最后声明仅供参考。\n\n"
+        "2. 核对结论、置信度、支撑/压力/失效条件、风险标记是否有数据依据；"
+        "若第一阶段未按「结论/置信度/周期/依据/关键价位/风险点」结构输出，请补齐或修正。\n"
+        "3. 指出明显错误、过度推断、前后矛盾或遗漏的关键风险点（如无问题请明确说明）。\n"
+        "4. 对每只股票给出最终复核意见：维持/修正结论，并给出调整后的置信度（高/中/低）"
+        "与适用周期（T+1/T+3/T+5）。\n"
+        "5. 关键数据缺失时须降低置信度；不得引入原始数据中不存在的新事实；最后声明仅供参考。\n\n"
         "【原始行情数据】\n" + market_text + "\n\n" + "\n\n".join(stock_texts)
         + "\n\n【第一阶段分析结论】\n" + first_result
     )
@@ -4453,9 +4626,13 @@ def _build_ai_advice_review_prompt(market_text: str, stock_texts: list[str],
         "或置信度不合理之处。\n"
         "严格只输出最终 JSON 对象（不要任何解释或 markdown 代码块），格式与第一轮相同：\n"
         '{"股票代码": {"action": "买|卖|持有|观望", "confidence": 0.0到1.0的小数, '
-        '"reason": "简明理由"}}\n'
+        '"horizon": "T+1|T+3|T+5", "reason": "简明理由", '
+        '"support": 支撑价或null, "resistance": 压力价或null, '
+        '"stop_loss": 失效/止损价或null, "risk_flags": ["风险标签"], '
+        '"evidence": ["关键数据依据"]}}\n'
         "必须覆盖这些代码：" + "、".join(codes) + "\n"
-        "不得引入原始数据中不存在的新事实。\n\n"
+        "同时校核 support/resistance/stop_loss 是否合理、risk_flags 是否与数据一致；"
+        "关键数据缺失时须降低置信度；不得引入原始数据中不存在的新事实。\n\n"
         "【原始行情数据】\n" + market_text + "\n\n" + "\n\n".join(stock_texts)
         + "\n\n【第一轮建议 JSON】\n" + json.dumps(first_advice, ensure_ascii=False)
     )
@@ -4537,10 +4714,41 @@ def _parse_ai_advice(text: str, codes: list[str]) -> dict:
         if conf > 1.0:
             conf = conf / 100.0
         conf = min(max(conf, 0.0), 1.0)
+
+        def _num_or_none(v):
+            if v is None or str(v).strip().lower() in ("null", "none", "nan", ""):
+                return None
+            try:
+                fv = float(str(v).replace("元", "").strip())
+                return round(fv, 3) if fv == fv else None
+            except Exception:
+                return None
+
+        horizon = str(item.get("horizon") or "").strip()[:12]
+        risk_flags = item.get("risk_flags")
+        if isinstance(risk_flags, str):
+            risk_flags = [risk_flags]
+        elif not isinstance(risk_flags, list):
+            risk_flags = []
+        risk_flags = [str(x)[:24] for x in risk_flags if str(x).strip()][:6]
+
+        evidence = item.get("evidence")
+        if isinstance(evidence, str):
+            evidence = [evidence]
+        elif not isinstance(evidence, list):
+            evidence = []
+        evidence = [str(x)[:140] for x in evidence if str(x).strip()][:5]
+
         out[str(code)] = {
             "action": action,
             "confidence": round(conf, 3),
             "reason": str(item.get("reason", ""))[:200],
+            "horizon": horizon,
+            "support": _num_or_none(item.get("support")),
+            "resistance": _num_or_none(item.get("resistance")),
+            "stop_loss": _num_or_none(item.get("stop_loss")),
+            "risk_flags": risk_flags,
+            "evidence": evidence,
         }
     return out
 
@@ -4551,14 +4759,102 @@ def _build_ai_advice_prompt(market_text: str, stock_texts: list[str],
         "请基于以下A股行情数据，对每只自选股给出短期操作建议。\n"
         "严格只输出一个 JSON 对象（不要任何解释或 markdown 代码块），格式：\n"
         '{"股票代码": {"action": "买|卖|持有|观望", "confidence": 0.0到1.0的小数, '
-        '"reason": "简明理由"}}\n'
+        '"horizon": "T+1|T+3|T+5", "reason": "简明理由", '
+        '"support": 支撑价或null, "resistance": 压力价或null, '
+        '"stop_loss": 失效/止损价或null, "risk_flags": ["风险标签"], '
+        '"evidence": ["关键数据依据"]}}\n'
         "必须覆盖这些代码：" + "、".join(codes) + "\n"
-        "如提供了【公司公告】【个股/行业新闻】【宏观与突发事件快讯】【行业与事件影响】，"
+        "要求：\n"
+        "1. confidence 需按证据清单权衡（趋势/量能/资金/相对强弱/事件催化/风险项）；"
+        "关键数据缺失或显示缓存准备中/-- 时须降低置信度或给持有/观望，不得臆测。\n"
+        "2. risk_flags 仅从数据中识别，可含：立案调查、减持、解禁、业绩预亏、ST/退市风险、"
+        "连续涨停高位、流动性不足、重大事件不确定、高波动、数据缺失；无则空数组。\n"
+        "3. support/resistance/stop_loss 尽量给出合理价位（可基于均线/区间高低点），无法判断填 null。\n"
+        "4. 结合【当前模拟盘状态】：买入需考虑可用资金与集中度，卖出需考虑可卖数量（T+1）；"
+        "若结论与【上次建议】相反或改变，必须给出新的明确依据。\n"
+        "5. 如提供了【公司公告】【个股/行业新闻】【宏观与突发事件快讯】【行业与事件影响】，"
         "请结合其判断并简要注明依据，区分确定事实与传闻、直接与间接影响，"
         "不得编造未提供的信息。\n\n"
         "【大盘与市场】\n" + market_text + "\n\n"
         "【自选股数据】\n" + "\n\n".join(stock_texts)
     )
+
+
+def _advice_portfolio_context(codes: list[str]) -> str:
+    """当前 AI建议策略模拟盘持仓/可用资金与上次建议（供提示词参考）。"""
+    lines = ["【当前模拟盘状态（AI建议策略，实时账本）】"]
+    try:
+        acc = paper_db.get_account(paper_db.MODE_LIVE, AI_STRATEGY_NAME)
+    except Exception:
+        acc = None
+    try:
+        positions = (
+            paper_db.get_positions(paper_db.MODE_LIVE, AI_STRATEGY_NAME) if acc else []
+        )
+    except Exception:
+        positions = []
+
+    def _fmt_price(v):
+        try:
+            return f"{float(v):.2f}"
+        except Exception:
+            return "--"
+
+    if not acc:
+        lines.append("- 模拟盘账户未创建；按无持仓、资金未知处理。")
+    else:
+        try:
+            lines.append(f"- 可用资金：{float(acc.get('cash') or 0):,.0f} 元")
+        except Exception:
+            lines.append("- 可用资金：--")
+        pos_list = []
+        held_codes = set()
+        for p in positions:
+            try:
+                qty = int(p.get("quantity") or 0)
+            except Exception:
+                qty = 0
+            if qty <= 0:
+                continue
+            code_p = str(p.get("code"))
+            held_codes.add(code_p)
+            avail = p.get("available")
+            pos_list.append(
+                f"{code_p} {p.get('stock', '')} 持仓{qty}股"
+                f"（可卖{avail if avail is not None else '--'}股，"
+                f"成本{_fmt_price(p.get('avg_cost'))}，现价{_fmt_price(p.get('last_price'))}）"
+            )
+        lines.append("- 当前持仓：" + ("；".join(pos_list) if pos_list else "无"))
+        not_held = [str(c) for c in codes if str(c) not in held_codes]
+        if not_held:
+            lines.append("- 自选股中当前未持有：" + "、".join(not_held))
+
+    try:
+        sig = _read_ai_signals()
+        prev_adv = sig.get("advice") or {}
+        prev_at = str(sig.get("generated_at") or "")
+        if isinstance(prev_adv, dict) and prev_adv:
+            parts = []
+            for c in codes:
+                item = prev_adv.get(str(c))
+                if isinstance(item, dict):
+                    parts.append(
+                        f"{c}: {item.get('action', '--')}"
+                        f"（置信度 {item.get('confidence', '--')}）"
+                    )
+            lines.append(
+                f"- 上次建议（{prev_at or '时间未知'}）："
+                + ("；".join(parts) if parts else "无")
+            )
+        else:
+            lines.append("- 上次建议：无")
+    except Exception:
+        lines.append("- 上次建议：无")
+    lines.append(
+        "- 交易约束：A股 T+1，当日买入不可卖；买入不超过可用资金；"
+        "若结论与上次相反或改变，必须给出新的明确依据，避免无依据频繁反向。"
+    )
+    return "\n".join(lines)
 
 
 def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
@@ -4601,7 +4897,11 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 dict(zip(spot["代码"].astype(str), spot["名称"].astype(str)))
                 if not spot.empty else {}
             )
-            market_text = _market_ai_context(snap)
+            market_text = _time_context_text() + "\n\n" + _market_ai_context(snap)
+            try:
+                market_text = market_text + "\n\n" + _advice_portfolio_context(codes)
+            except Exception:
+                pass
             stock_texts = []
             for c in codes:
                 nm = names.get(c, c)
@@ -4609,6 +4909,7 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                     lambda c=c, nm=nm: _stock_ai_context(
                         c, nm, spot, flow,
                         cap_map, main_map, prev5_map, prev_day_map, val_map,
+                        limit_stats=snap.get("limit_stats"),
                     ),
                     30,
                     f"### {c} {nm}\n（行情上下文获取超时）",
@@ -4670,6 +4971,32 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                     ):
                         if pd.notna(pv) and pv > 0:
                             price_map[str(ck)] = float(pv)
+                try:
+                    sent_now = _sentiment_score(
+                        snap.get("breadth"),
+                        snap.get("market_amount_vs_ma5"),
+                        snap.get("market_amount_vs_ma20"),
+                        snap.get("limit_stats"),
+                        snap.get("main_flow"),
+                        snap.get("market_amount"),
+                    )
+                    sent_score = sent_now.get("score")
+                    regime_label = sent_now.get("label") or ""
+                except Exception:
+                    sent_score, regime_label = None, ""
+                consensus_map = {}
+                try:
+                    for ck, txt in zip(codes, stock_texts):
+                        m = re.search(
+                            r"策略共识[^：]*：买入 (\d+) 个.*?卖出 (\d+) 个", txt
+                        )
+                        if m:
+                            b_n, s_n = int(m.group(1)), int(m.group(2))
+                            consensus_map[str(ck)] = (
+                                "买" if b_n > s_n else ("卖" if s_n > b_n else "无")
+                            )
+                except Exception:
+                    consensus_map = {}
                 hist_records = []
                 for code_key, item in (advice or {}).items():
                     if not isinstance(item, dict):
@@ -4686,6 +5013,15 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                         "confidence": item.get("confidence"),
                         "reason": item.get("reason", ""),
                         "price": price_map.get(str(code_key)),
+                        "horizon": item.get("horizon"),
+                        "support": item.get("support"),
+                        "resistance": item.get("resistance"),
+                        "stop_loss": item.get("stop_loss"),
+                        "risk_flags": item.get("risk_flags") or [],
+                        "evidence": item.get("evidence") or [],
+                        "sentiment_score": sent_score,
+                        "regime": regime_label,
+                        "consensus": consensus_map.get(str(code_key)),
                     })
                 _append_advice_history(hist_records)
             except Exception:
@@ -4753,9 +5089,57 @@ def _load_advice_history() -> list[dict]:
         return []
 
 
+_CONF_BUCKETS = ("<0.6", "0.6-0.7", "0.7-0.8", "≥0.8")
+_HIT_HORIZONS = (1, 5, 20)
+
+
+def _new_stat_agg():
+    return {
+        h: {
+            "total": 0, "hit": 0, "ret_sum": 0.0,
+            "ex_sum": 0.0, "ex_n": 0,
+            "mae_sum": 0.0, "mfe_sum": 0.0, "exc_n": 0,
+        }
+        for h in _HIT_HORIZONS
+    }
+
+
+def _finalize_stat_agg(agg):
+    out = {}
+    for h in _HIT_HORIZONS:
+        a = agg.get(h) or {}
+        total = a.get("total", 0)
+        if total <= 0:
+            continue
+        out[h] = {
+            "total": total,
+            "hit": a.get("hit", 0),
+            "hit_rate": a.get("hit", 0) / total * 100,
+            "avg_ret": a.get("ret_sum", 0.0) / total,
+            "avg_excess": (a["ex_sum"] / a["ex_n"]) if a.get("ex_n") else None,
+            "avg_mae": (a["mae_sum"] / a["exc_n"]) if a.get("exc_n") else None,
+            "avg_mfe": (a["mfe_sum"] / a["exc_n"]) if a.get("exc_n") else None,
+        }
+    return out
+
+
+def _conf_bucket(conf):
+    try:
+        c = float(conf)
+    except Exception:
+        return None
+    if c < 0.6:
+        return "<0.6"
+    if c < 0.7:
+        return "0.6-0.7"
+    if c < 0.8:
+        return "0.7-0.8"
+    return "≥0.8"
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _compute_advice_hit_stats():
-    """统计已落盘 AI 建议的 T+1/T+5/T+20 命中率与相对沪深300方向超额。"""
+    """统计已落盘AI建议：总体/置信度分桶/方向/行情状态/共识/MAE-MFE/相对沪深300。"""
     import bisect
 
     hist = _load_advice_history()
@@ -4792,11 +5176,26 @@ def _compute_advice_hit_stats():
         val = bench_closes[pos]
         return float(val) if pd.notna(val) else None
 
-    horizons = (1, 5, 20)
-    agg = {
-        h: {"total": 0, "hit": 0, "ret_sum": 0.0, "ex_sum": 0.0, "ex_n": 0}
-        for h in horizons
-    }
+    overall = _new_stat_agg()
+    by_action = {k: _new_stat_agg() for k in ("买", "卖")}
+    by_conf = {b: _new_stat_agg() for b in _CONF_BUCKETS}
+    by_regime = {}
+    by_consensus = {k: _new_stat_agg() for k in ("一致", "不一致")}
+
+    def _accum(agg, h, ret, hit, excess, mae, mfe):
+        a = agg[h]
+        a["total"] += 1
+        if hit:
+            a["hit"] += 1
+        a["ret_sum"] += ret
+        if excess is not None:
+            a["ex_sum"] += excess
+            a["ex_n"] += 1
+        if mae is not None and mfe is not None:
+            a["mae_sum"] += mae
+            a["mfe_sum"] += mfe
+            a["exc_n"] += 1
+
     today = dt.date.today()
     start = (today - dt.timedelta(days=400)).strftime("%Y%m%d")
     end = today.strftime("%Y%m%d")
@@ -4811,6 +5210,14 @@ def _compute_advice_hit_stats():
             daily = daily.sort_values("日期").reset_index(drop=True)
             dates = list(pd.to_datetime(daily["日期"]).dt.date)
             closes = list(pd.to_numeric(daily["收盘"], errors="coerce"))
+            highs = (
+                list(pd.to_numeric(daily["最高"], errors="coerce"))
+                if "最高" in daily.columns else []
+            )
+            lows = (
+                list(pd.to_numeric(daily["最低"], errors="coerce"))
+                if "最低" in daily.columns else []
+            )
         except Exception:
             continue
         for r in recs:
@@ -4829,8 +5236,14 @@ def _compute_advice_hit_stats():
             if not base_price or base_price <= 0:
                 continue
             action = r.get("action")
+            conf_key = _conf_bucket(r.get("confidence"))
+            regime_key = str(r.get("regime") or "").strip()
+            consensus = str(r.get("consensus") or "").strip()
+            cons_key = None
+            if consensus in ("买", "卖"):
+                cons_key = "一致" if consensus == action else "不一致"
             b_base = _bench_close(rec_date)
-            for h in horizons:
+            for h in _HIT_HORIZONS:
                 tgt = idx + h
                 if tgt >= len(dates):
                     continue
@@ -4839,30 +5252,54 @@ def _compute_advice_hit_stats():
                     continue
                 ret = (float(fut) / base_price - 1) * 100
                 hit = (ret > 0) if action == "买" else (ret < 0)
-                a = agg[h]
-                a["total"] += 1
-                if hit:
-                    a["hit"] += 1
-                a["ret_sum"] += ret
+                excess = None
                 if b_base:
                     b_fut = _bench_close(dates[tgt])
                     if b_fut:
                         bench_ret = (b_fut / b_base - 1) * 100
                         excess = (ret - bench_ret) if action == "买" else (bench_ret - ret)
-                        a["ex_sum"] += excess
-                        a["ex_n"] += 1
-    out = {"records": sum(len(v) for v in by_code.values()), "horizons": {}}
-    for h in horizons:
-        a = agg[h]
-        if a["total"] <= 0:
-            continue
-        out["horizons"][h] = {
-            "total": a["total"], "hit": a["hit"],
-            "hit_rate": a["hit"] / a["total"] * 100,
-            "avg_ret": a["ret_sum"] / a["total"],
-            "avg_excess": (a["ex_sum"] / a["ex_n"]) if a["ex_n"] else None,
-        }
-    return out if out["horizons"] else None
+                mae = mfe = None
+                if highs and lows and len(highs) > tgt:
+                    try:
+                        win_h = [
+                            float(x) for x in highs[idx + 1: tgt + 1]
+                            if pd.notna(x)
+                        ]
+                        win_l = [
+                            float(x) for x in lows[idx + 1: tgt + 1]
+                            if pd.notna(x)
+                        ]
+                        if win_h and win_l:
+                            if action == "买":
+                                mae = (min(win_l) / base_price - 1) * 100
+                                mfe = (max(win_h) / base_price - 1) * 100
+                            else:
+                                mae = -(max(win_h) / base_price - 1) * 100
+                                mfe = -(min(win_l) / base_price - 1) * 100
+                    except Exception:
+                        mae = mfe = None
+                _accum(overall, h, ret, hit, excess, mae, mfe)
+                _accum(by_action[action], h, ret, hit, excess, mae, mfe)
+                if conf_key:
+                    _accum(by_conf[conf_key], h, ret, hit, excess, mae, mfe)
+                if regime_key:
+                    if regime_key not in by_regime:
+                        by_regime[regime_key] = _new_stat_agg()
+                    _accum(by_regime[regime_key], h, ret, hit, excess, mae, mfe)
+                if cons_key:
+                    _accum(by_consensus[cons_key], h, ret, hit, excess, mae, mfe)
+
+    overall_out = _finalize_stat_agg(overall)
+    if not overall_out:
+        return None
+    return {
+        "records": sum(len(v) for v in by_code.values()),
+        "horizons": overall_out,
+        "by_action": {k: _finalize_stat_agg(v) for k, v in by_action.items()},
+        "by_confidence": {k: _finalize_stat_agg(v) for k, v in by_conf.items()},
+        "by_regime": {k: _finalize_stat_agg(v) for k, v in by_regime.items()},
+        "by_consensus": {k: _finalize_stat_agg(v) for k, v in by_consensus.items()},
+    }
 
 
 _CRITICAL_FLASH_KEYWORDS = (
@@ -4974,6 +5411,33 @@ def _maybe_request_ai_advice(watch_snapshot: dict, idx_snapshot: dict) -> None:
     _start_ai_advice_job(codes, idx_snapshot or {}, ctx, api_key=api_key)
 
 
+def _render_hit_stat_table(title: str, by_group: dict) -> None:
+    """展示分维度命中率表格（T+1/T+5/T+20 命中率与 T+5 平均方向超额）。"""
+    rows = []
+    for name, hs in (by_group or {}).items():
+        if not hs:
+            continue
+        row = {"分组": str(name)}
+        for h in (1, 5, 20):
+            d = hs.get(h)
+            if d:
+                row[f"T+{h}命中率"] = (
+                    f"{d['hit_rate']:.1f}% ({d['hit']}/{d['total']})"
+                )
+            else:
+                row[f"T+{h}命中率"] = "--"
+        d_ref = hs.get(5) or hs.get(1) or next(iter(hs.values()), None)
+        if d_ref and d_ref.get("avg_excess") is not None:
+            row["平均方向超额"] = f"{d_ref['avg_excess']:+.2f}%"
+        else:
+            row["平均方向超额"] = "--"
+        rows.append(row)
+    if not rows:
+        return
+    st.caption(title)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+
+
 def page_ai() -> None:
     st.title("🤖 AI 分析")
     _bootstrap_state()
@@ -5057,7 +5521,8 @@ def page_ai() -> None:
             st.subheader("AI建议命中率统计")
             st.caption(
                 f"基于已落盘可操作建议（买/卖）共 {advice_stats['records']} 条；"
-                "命中=买后上涨 / 卖后下跌；超额为按方向相对沪深300；T+N 尚需后续交易日才计入。"
+                "命中=买后上涨 / 卖后下跌；超额为按方向相对沪深300；"
+                "MAE=最大不利回撤 / MFE=最大有利浮盈（按方向）；T+N 尚需后续交易日才计入。"
             )
             stat_cols = st.columns(3)
             for col, h in zip(stat_cols, (1, 5, 20)):
@@ -5069,11 +5534,29 @@ def page_ai() -> None:
                     )
                     ex = d.get("avg_excess")
                     ex_txt = f"{ex:+.2f}%" if ex is not None else "--"
+                    mae = d.get("avg_mae")
+                    mfe = d.get("avg_mfe")
+                    mae_txt = f"{mae:+.2f}%" if mae is not None else "--"
+                    mfe_txt = f"{mfe:+.2f}%" if mfe is not None else "--"
                     col.caption(
-                        f"平均涨跌 {d['avg_ret']:+.2f}% · 平均方向超额 {ex_txt}"
+                        f"平均涨跌 {d['avg_ret']:+.2f}% · 方向超额 {ex_txt} · "
+                        f"MAE {mae_txt} · MFE {mfe_txt}"
                     )
                 else:
                     col.metric(f"T+{h} 命中率", "--", "暂无样本")
+            with st.expander(
+                "分维度命中率（置信度分桶 / 买卖方向 / 行情状态 / 技术共识）",
+                expanded=False,
+            ):
+                _render_hit_stat_table("按置信度分桶", advice_stats.get("by_confidence"))
+                _render_hit_stat_table("按买卖方向", advice_stats.get("by_action"))
+                _render_hit_stat_table(
+                    "按行情状态（情绪分档，仅新记录）", advice_stats.get("by_regime")
+                )
+                _render_hit_stat_table(
+                    "按12技术策略共识一致度（仅新记录）",
+                    advice_stats.get("by_consensus"),
+                )
 
     st.divider()
     codes = list(st.session_state.get("watchlist", []))
