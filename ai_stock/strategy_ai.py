@@ -42,6 +42,17 @@ def _interval_minutes() -> int:
     return max(5, min(240, value))
 
 
+def _signal_max_age_minutes() -> int:
+    """建议有效期（分钟）：优先 ai_signal_max_age_min，否则自动取 2×请求间隔（至少60）。"""
+    try:
+        value = int(float(_config_value("ai_signal_max_age_min", 0)))
+    except Exception:
+        value = 0
+    if value > 0:
+        return max(5, min(480, value))
+    return max(_interval_minutes() * 2, 60)
+
+
 def ai_signal_detail(df=None, code: str | None = None) -> dict | None:
     """按股票代码读取当日有效的 AI 建议详情（买/卖 且置信度达标）。"""
     if not code:
@@ -58,7 +69,7 @@ def ai_signal_detail(df=None, code: str | None = None) -> dict | None:
         return None
     if generated_ts <= 0:
         return None
-    max_age = max(_interval_minutes() * 3, 120) * 60
+    max_age = _signal_max_age_minutes() * 60
     if time.time() - generated_ts > max_age:
         return None
     item = (data.get("advice") or {}).get(str(code))
@@ -83,6 +94,7 @@ def ai_signal_detail(df=None, code: str | None = None) -> dict | None:
         "risk_flags": item.get("risk_flags") or [],
         "evidence": item.get("evidence") or [],
         "reason": item.get("reason") or "",
+        "ref_price": item.get("ref_price") or item.get("price"),
         "prompt_version": data.get("prompt_version") or "",
         "model": data.get("model") or "",
         "two_stage": data.get("two_stage"),

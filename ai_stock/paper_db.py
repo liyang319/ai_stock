@@ -77,6 +77,11 @@ CREATE TABLE IF NOT EXISTS positions (
     avg_cost REAL NOT NULL DEFAULT 0,
     last_price REAL NOT NULL DEFAULT 0,
     prev_close REAL NOT NULL DEFAULT 0,
+    stop_loss REAL,
+    take_profit REAL,
+    advice_date TEXT,
+    advice_horizon TEXT,
+    advice_price REAL,
     updated_at TEXT,
     UNIQUE(mode, strategy, code)
 );
@@ -128,6 +133,16 @@ def _open():
     if "prev_close" not in pos_cols:
         conn.execute("ALTER TABLE positions ADD COLUMN prev_close REAL DEFAULT 0")
         conn.execute("UPDATE positions SET prev_close=avg_cost WHERE prev_close IS NULL OR prev_close=0")
+    for col_def in (
+        "stop_loss REAL",
+        "take_profit REAL",
+        "advice_date TEXT",
+        "advice_horizon TEXT",
+        "advice_price REAL",
+    ):
+        col_name = col_def.split()[0]
+        if col_name not in pos_cols:
+            conn.execute(f"ALTER TABLE positions ADD COLUMN {col_def}")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
     if "initial_asset" not in cols:
         conn.execute("ALTER TABLE accounts ADD COLUMN initial_asset REAL DEFAULT 0")
@@ -321,7 +336,8 @@ def get_account(mode: str, strategy: str):
 def get_positions(mode: str, strategy: str) -> list[dict]:
     with closing(_open()) as conn:
         rows = conn.execute(
-            "SELECT code, stock, quantity, available, avg_cost, last_price, prev_close "
+            "SELECT code, stock, quantity, available, avg_cost, last_price, prev_close, "
+            "stop_loss, take_profit, advice_date, advice_horizon, advice_price "
             "FROM positions WHERE mode=? AND strategy=? ORDER BY code",
             (mode, strategy),
         ).fetchall()
@@ -521,6 +537,7 @@ def execute_signals(mode: str, entries: list[dict],
                 (mode, strategy, code),
             ).fetchone()
 
+            realized_delta = 0.0
             if action == "买":
                 if entry.get("use_entry_qty"):
                     try:
@@ -548,31 +565,54 @@ def execute_signals(mode: str, entries: list[dict],
                     continue
                 total_fee = commission + stamp + transfer
                 cash -= amount + total_fee
+                stop_loss_v = entry.get("stop_loss")
+                take_profit_v = entry.get("take_profit")
+                advice_date_v = entry.get("advice_date")
+                advice_horizon_v = entry.get("advice_horizon")
+                advice_price_v = (
+                    entry.get("advice_price")
+                    if entry.get("advice_price") is not None else price
+                )
                 if pos:
                     new_qty = int(pos["quantity"]) + qty
                     new_cost = (float(pos["avg_cost"]) * int(pos["quantity"])
                                 + amount + total_fee) / new_qty
                     conn.execute(
                         "UPDATE positions SET quantity=?, avg_cost=?, last_price=?, "
+                        "stop_loss=COALESCE(?, stop_loss), "
+                        "take_profit=COALESCE(?, take_profit), "
+                        "advice_date=COALESCE(?, advice_date), "
+                        "advice_horizon=COALESCE(?, advice_horizon), "
+                        "advice_price=COALESCE(?, advice_price), "
                         "updated_at=? WHERE id=?",
-                        (new_qty, new_cost, price, now, pos["id"]),
+                        (new_qty, new_cost, price, stop_loss_v, take_profit_v,
+                         advice_date_v, advice_horizon_v, advice_price_v,
+                         now, pos["id"]),
                     )
                 else:
                     cost = (amount + total_fee) / qty
                     prev_close = float(entry.get("prev_close") or price)
                     conn.execute(
                         "INSERT INTO positions (mode, strategy, code, stock, quantity, "
-                        "available, avg_cost, last_price, prev_close, updated_at) "
-                        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+                        "available, avg_cost, last_price, prev_close, stop_loss, "
+                        "take_profit, advice_date, advice_horizon, advice_price, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (mode, strategy, code, stock, qty, cost, price,
-                         prev_close, now),
+                         prev_close, stop_loss_v, take_profit_v, advice_date_v,
+                         advice_horizon_v, advice_price_v, now),
                     )
             else:
                 if not pos or int(pos["quantity"]) <= 0:
                     results.append({"skip": "无持仓", "strategy": strategy, "code": code})
                     continue
                 available = int(pos["available"])
-                if str(settings.get("sell_mode", "全部可用")) == "全部可用":
+                if entry.get("use_entry_qty"):
+                    try:
+                        qty = max(int(float(entry.get("quantity") or 0)) // 100 * 100, 0)
+                    except Exception:
+                        qty = 0
+                    qty = min(qty, available)
+                elif str(settings.get("sell_mode", "全部可用")) == "全部可用":
                     qty = available
                 else:
                     qty = min(int(settings["sell_qty"]), available)
@@ -583,15 +623,23 @@ def execute_signals(mode: str, entries: list[dict],
                 commission, stamp, transfer = _fees(settings, "卖", amount)
                 total_fee = commission + stamp + transfer
                 cash += amount - total_fee
-                realized = float(account["realized_pnl"]) + (
-                    price - float(pos["avg_cost"])) * qty - total_fee
+                realized_delta = (price - float(pos["avg_cost"])) * qty - total_fee
+                realized = float(account["realized_pnl"]) + realized_delta
                 new_qty = max(int(pos["quantity"]) - qty, 0)
                 new_available = max(int(pos["available"]) - qty, 0)
-                conn.execute(
-                    "UPDATE positions SET quantity=?, available=?, last_price=?, "
-                    "updated_at=? WHERE id=?",
-                    (new_qty, new_available, price, now, pos["id"]),
-                )
+                if new_qty <= 0:
+                    conn.execute(
+                        "UPDATE positions SET quantity=?, available=?, last_price=?, "
+                        "stop_loss=NULL, take_profit=NULL, advice_date=NULL, "
+                        "advice_horizon=NULL, advice_price=NULL, updated_at=? WHERE id=?",
+                        (new_qty, new_available, price, now, pos["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE positions SET quantity=?, available=?, last_price=?, "
+                        "updated_at=? WHERE id=?",
+                        (new_qty, new_available, price, now, pos["id"]),
+                    )
                 conn.execute(
                     "UPDATE accounts SET realized_pnl=? WHERE mode=? AND strategy=?",
                     (realized, mode, strategy),
@@ -614,9 +662,30 @@ def execute_signals(mode: str, entries: list[dict],
             results.append({
                 "strategy": strategy, "code": code, "action": action,
                 "price": price, "quantity": qty,
+                "realized_pnl": realized_delta if action == "卖" else 0.0,
             })
         conn.commit()
     return results
+
+
+def after_take_profit(mode: str, strategy: str, code: str) -> None:
+    """压力位部分止盈成交后：清除止盈价，并把止损上移到成本价（保本）。"""
+    with _LOCK, closing(_open()) as conn:
+        row = conn.execute(
+            "SELECT id, avg_cost, stop_loss, quantity FROM positions "
+            "WHERE mode=? AND strategy=? AND code=?",
+            (mode, strategy, str(code)),
+        ).fetchone()
+        if not row or int(row["quantity"] or 0) <= 0:
+            return
+        cost = float(row["avg_cost"] or 0)
+        cur_stop = row["stop_loss"]
+        new_stop = cost if cur_stop is None else max(float(cur_stop), cost)
+        conn.execute(
+            "UPDATE positions SET stop_loss=?, take_profit=NULL, updated_at=? WHERE id=?",
+            (new_stop, dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), row["id"]),
+        )
+        conn.commit()
 
 
 def reset_account(mode: str, strategy: str, trade_date: str,

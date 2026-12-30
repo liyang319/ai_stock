@@ -175,6 +175,11 @@ AI_HISTORY_FILE = Path(
 AI_PROMPT_VERSION = "v5-structured-risk"
 AI_REVIEW_PROMPT_VERSION = "risk-v1"
 AI_MODEL_NAME = "deepseek-chat"
+AI_RISK_EVENTS_FILE = Path(
+    os.environ.get(
+        "AI_RISK_EVENTS_FILE", Path(__file__).with_name("ai_risk_events.jsonl")
+    )
+)
 
 
 def normalize_code(raw: str) -> str:
@@ -2176,10 +2181,78 @@ def run_enabled_strategies(snapshot: dict) -> None:
 
             ai_qty_override = None
             use_entry_qty = False
+            ai_entry_risk = {}
             if strategy == AI_STRATEGY_NAME and isinstance(ai_detail, dict):
+                code_name = names.get(code, code)
+                # 实时价（优先快照最新价，否则日K收盘）
+                spot_px = None
+                if not spot.empty and "最新价" in spot.columns:
+                    sr = spot[spot["代码"].astype(str) == code]
+                    if not sr.empty:
+                        spot_px = to_float(sr.iloc[0].get("最新价"))
+                if not spot_px:
+                    spot_px = to_float(daily["收盘"].iloc[-1])
+
+                # 价格漂移校验：相对建议生成时参考价偏离过大则视为过期信号
+                drift_limit = float(ai_cfg.get("price_drift_pct", 3.0) or 0)
+                ref_price = to_float(ai_detail.get("ref_price"))
+                if (
+                    drift_limit > 0
+                    and ref_price and ref_price > 0
+                    and spot_px and spot_px > 0
+                ):
+                    drift_pct = abs(spot_px / ref_price - 1) * 100
+                    if drift_pct > drift_limit:
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            f"价格偏离参考价 {drift_pct:.1f}% > {drift_limit:.1f}%，信号视为过期",
+                        )
+                        continue
+
+                # 止损/失效价
+                raw_stop = ai_detail.get("stop_loss")
+                if raw_stop is None:
+                    raw_stop = ai_detail.get("support")
+                stop_val = to_float(raw_stop)
+                if (
+                    action == "买"
+                    and stop_val is not None
+                    and stop_val > 0
+                    and spot_px and spot_px <= stop_val
+                ):
+                    _log_ai_exec_note(
+                        code, code_name, action,
+                        f"现价 {spot_px:.2f} 已跌破止损/失效价 {stop_val:.2f}，建议失效",
+                    )
+                    continue  # 买入建议已跌破止损/失效价
+
+                # risk_flags 执行端硬约束（高等级禁止买入，其他风险仓位减半）
+                risk_block = False
+                risk_scale = 1.0
+                risk_flags_val = ai_detail.get("risk_flags") or []
+                if ai_cfg.get("risk_flag_block", True):
+                    risk_block, risk_scale = _ai_risk_flag_effect(risk_flags_val)
+                if action == "买" and risk_block:
+                    flags_txt = "、".join(str(x) for x in risk_flags_val) or "-"
+                    _log_ai_exec_note(
+                        code, code_name, action,
+                        f"risk_flags 硬约束禁止买入：{flags_txt}",
+                    )
+                    continue
+                if action == "买" and risk_scale < 1:
+                    flags_txt = "、".join(str(x) for x in risk_flags_val) or "-"
+                    _log_ai_exec_note(
+                        code, code_name, action,
+                        f"命中风险项，买入仓位减半：{flags_txt}",
+                    )
+
                 # 9.1 每日最大交易次数
                 max_daily = int(ai_cfg.get("max_daily_trades") or 0)
                 if max_daily > 0 and ai_today_count >= max_daily:
+                    _log_ai_exec_note(
+                        code, code_name, action,
+                        f"达到每日最大交易次数 {max_daily}",
+                    )
                     continue
                 # 9.2 同一股票反向信号冷却（冷却期内不反向）
                 cool_min = int(ai_cfg.get("flip_cooldown_min") or 0)
@@ -2201,6 +2274,11 @@ def run_enabled_strategies(snapshot: dict) -> None:
                                 and (dt.datetime.now() - last_dt).total_seconds()
                                 < cool_min * 60
                             ):
+                                _log_ai_exec_note(
+                                    code, code_name, action,
+                                    f"反向信号冷却中（上次 {last_order.get('action')} 于 "
+                                    f"{created or '--'}）",
+                                )
                                 continue
                     except Exception:
                         pass
@@ -2209,20 +2287,19 @@ def run_enabled_strategies(snapshot: dict) -> None:
                 if ai_cfg.get("regime_filter") and ai_sentiment and action == "买":
                     sc = int(ai_sentiment.get("score", 50))
                     if sc <= 25 or sc >= 80:
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            f"市场情绪分 {sc} 极端（≤25或≥80），暂停买入",
+                        )
                         continue
                     if sc <= 35 or sc >= 75:
                         regime_scale = 0.5
 
-                # 9.4 / 10 单股最大仓位 + 动态仓位（置信度 × 波动率 × 情绪）
+                # 9.4 / 10 单只最大仓位 + 动态仓位（置信度 × 波动率 × 情绪 × 风险）
                 if action == "买":
-                    px = None
-                    if not spot.empty and "最新价" in spot.columns:
-                        sr = spot[spot["代码"].astype(str) == code]
-                        if not sr.empty:
-                            px = to_float(sr.iloc[0].get("最新价"))
-                    if not px:
-                        px = to_float(daily["收盘"].iloc[-1])
+                    px = spot_px
                     if not px or px <= 0:
+                        _log_ai_exec_note(code, code_name, action, "无有效价格")
                         continue
                     try:
                         settings_now = paper_db.get_settings()
@@ -2258,6 +2335,10 @@ def run_enabled_strategies(snapshot: dict) -> None:
                     max_val = float(ai_cfg.get("max_position_pct", 0.25)) * equity
                     room = max_val - cur_val
                     if room < px * 100:
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            "单股仓位已达上限或剩余空间不足100股",
+                        )
                         continue  # 单股仓位已达上限或空间不足100股
                     if ai_cfg.get("dynamic_sizing"):
                         conf = float(ai_detail.get("confidence") or 0)
@@ -2285,7 +2366,7 @@ def run_enabled_strategies(snapshot: dict) -> None:
                             pass
                         target_pct = (
                             float(ai_cfg.get("base_position_pct", 0.10))
-                            * conf_scale * vol_scale * regime_scale
+                            * conf_scale * vol_scale * regime_scale * risk_scale
                         )
                         cash_cap = (
                             cash_now * 0.98 if cash_now > 0
@@ -2298,10 +2379,29 @@ def run_enabled_strategies(snapshot: dict) -> None:
                         qty = min(qty, int(room / px / 100) * 100)
                         if cash_now > 0:
                             qty = min(qty, int(cash_now * 0.98 / px / 100) * 100)
+                        if risk_scale < 1:
+                            qty = int(qty * risk_scale // 100) * 100
                     if qty < 100:
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            f"目标仓位/现金不足100股（qty={qty}）",
+                        )
                         continue
                     ai_qty_override = qty
                     use_entry_qty = True
+                    # 止损/止盈/周期等风控字段（供持仓自动风控使用）
+                    tp_val = to_float(ai_detail.get("resistance"))
+                    if stop_val is not None and stop_val > 0 and stop_val < px:
+                        ai_entry_risk["stop_loss"] = float(stop_val)
+                    if tp_val is not None and tp_val > 0 and tp_val > px:
+                        ai_entry_risk["take_profit"] = float(tp_val)
+                    ai_entry_risk["advice_price"] = float(px)
+                    ai_entry_risk["advice_horizon"] = str(
+                        ai_detail.get("horizon") or ""
+                    )
+                    ai_entry_risk["advice_date"] = dt.datetime.now().strftime(
+                        "%Y-%m-%d"
+                    )
 
             seen.add(signal_key)
             now_dt = dt.datetime.now()
@@ -2338,6 +2438,7 @@ def run_enabled_strategies(snapshot: dict) -> None:
                         entry["confidence"] = ai_detail.get("confidence")
                         entry["horizon"] = ai_detail.get("horizon")
                         entry["risk_flags"] = ai_detail.get("risk_flags") or []
+                    entry.update(ai_entry_risk)
                     ai_today_count += 1
                     if ai_account is not None and use_entry_qty and ai_qty_override:
                         try:
@@ -2380,6 +2481,176 @@ def run_enabled_strategies(snapshot: dict) -> None:
             # 未开启模拟交易：交易数据与日志均为信号口径
             _persist_trade_logs(trade_entries)
             _log_signal_entries(trade_entries)
+
+
+def run_ai_position_guards(snapshot: dict) -> None:
+    """AI建议持仓自动风控：止损/失效价、压力位部分止盈、到期时间止损。"""
+    if not is_trading_time():
+        return
+    if not st.session_state.get("sim_running"):
+        return
+    if AI_STRATEGY_NAME not in selected_strategies():
+        return
+    spot = snapshot.get("spot", pd.DataFrame())
+    if spot is None or spot.empty:
+        return
+    price_map = {}
+    if "最新价" in spot.columns:
+        for ck, pv in zip(
+            spot["代码"].astype(str),
+            pd.to_numeric(spot["最新价"], errors="coerce"),
+        ):
+            if pd.notna(pv) and pv > 0:
+                price_map[str(ck)] = float(pv)
+    name_map = {}
+    if "名称" in spot.columns:
+        name_map = dict(zip(spot["代码"].astype(str), spot["名称"].astype(str)))
+    try:
+        positions = paper_db.get_positions(paper_db.MODE_LIVE, AI_STRATEGY_NAME)
+    except Exception:
+        return
+    if not positions:
+        return
+    ai_cfg = _ai_exec_config()
+    take_profit_ratio = float(ai_cfg.get("take_profit_pct", 0.5) or 0.5)
+    time_stop_on = bool(ai_cfg.get("time_stop", True))
+    now_dt = dt.datetime.now()
+    now = now_dt.strftime("%H:%M:%S")
+    trade_date = now_dt.strftime("%Y-%m-%d")
+    entries = []
+    for p in positions:
+        code = str(p.get("code") or "")
+        if not code:
+            continue
+        qty = int(p.get("quantity") or 0)
+        available = int(p.get("available") or 0)
+        if qty <= 0 or available <= 0:
+            continue
+        price = price_map.get(code)
+        if not price or price <= 0:
+            continue
+        stop_loss = to_float(p.get("stop_loss"))
+        take_profit = to_float(p.get("take_profit"))
+        guard_kind = None
+        guard_reason = None
+        sell_qty = 0
+        if stop_loss is not None and stop_loss > 0 and price <= stop_loss:
+            guard_kind = "stop_loss"
+            guard_reason = f"跌破止损/失效价 {stop_loss:.2f}"
+            sell_qty = available
+        elif take_profit is not None and take_profit > 0 and price >= take_profit:
+            guard_kind = "take_profit"
+            guard_reason = f"达到压力位 {take_profit:.2f}，部分止盈"
+            raw_sell = int(available * take_profit_ratio // 100) * 100
+            if raw_sell < 100:
+                raw_sell = available
+            sell_qty = min(raw_sell, available) // 100 * 100
+        elif time_stop_on:
+            adv_date_s = str(p.get("advice_date") or "")[:10]
+            horizon_days = _parse_horizon_days(p.get("advice_horizon"))
+            if adv_date_s and horizon_days:
+                try:
+                    start_d = dt.datetime.strptime(adv_date_s, "%Y-%m-%d").date()
+                    held_days = len(pd.bdate_range(start_d, now_dt.date())) - 1
+                except Exception:
+                    held_days = 0
+                if held_days >= horizon_days:
+                    guard_kind = "time_stop"
+                    guard_reason = (
+                        f"持有超过周期 {p.get('advice_horizon')}"
+                        f"（{held_days}个交易日），到期平仓"
+                    )
+                    sell_qty = available
+        if guard_kind is None or sell_qty < 100:
+            continue
+        prev_close = None
+        try:
+            prev_close = float(p.get("prev_close") or 0) or None
+        except Exception:
+            prev_close = None
+        stock_name = str(p.get("stock") or name_map.get(code) or code)
+        entries.append({
+            "strategy": AI_STRATEGY_NAME,
+            "code": code,
+            "stock": stock_name,
+            "action": "卖",
+            "price": price,
+            "prev_close": prev_close,
+            "quantity": sell_qty,
+            "use_entry_qty": True,
+            "time": now,
+            "date": trade_date,
+            "source": SOURCE_LIVE,
+            "guard_kind": guard_kind,
+            "guard_reason": guard_reason,
+            "advice_date": p.get("advice_date"),
+            "advice_horizon": p.get("advice_horizon"),
+            "advice_price": p.get("advice_price"),
+            "stop_loss": p.get("stop_loss"),
+            "take_profit": p.get("take_profit"),
+        })
+    if not entries:
+        return
+    try:
+        results = paper_db.execute_signals(paper_db.MODE_LIVE, entries, price_map)
+    except Exception as exc:
+        add_log(f"AI持仓风控执行失败：{exc}", "debug")
+        return
+    if results is None:
+        return
+    _persist_trade_logs(_fills_from_results(entries, results))
+    _log_paper_results(entries, results)
+    result_map = {
+        str(r.get("code")): r for r in results
+        if r and r.get("code")
+    }
+    now_iso = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    event_records = []
+    for e in entries:
+        r = result_map.get(e["code"]) or {}
+        filled_now = bool(r and r.get("price") is not None and not r.get("skip"))
+        event_records.append({
+            "ts": time.time(),
+            "datetime": now_iso,
+            "date": trade_date,
+            "code": e["code"],
+            "stock": e["stock"],
+            "guard_kind": e.get("guard_kind"),
+            "guard_reason": e.get("guard_reason"),
+            "trigger_price": e.get("price"),
+            "signal_qty": e.get("quantity"),
+            "status": "filled" if filled_now else "skipped",
+            "fill_price": r.get("price") if filled_now else None,
+            "fill_qty": r.get("quantity") if filled_now else None,
+            "skip_reason": "" if filled_now else str(r.get("skip") or "未成交"),
+            "realized_pnl": r.get("realized_pnl") if filled_now else None,
+            "advice_date": e.get("advice_date"),
+            "advice_horizon": e.get("advice_horizon"),
+            "advice_price": e.get("advice_price"),
+            "stop_loss": e.get("stop_loss"),
+            "take_profit": e.get("take_profit"),
+        })
+    _append_risk_events(event_records)
+    filled_codes = {
+        str(r.get("code")): r for r in results
+        if r and r.get("price") is not None and not r.get("skip")
+    }
+    for e in entries:
+        if e.get("guard_kind") == "take_profit" and e["code"] in filled_codes:
+            try:
+                paper_db.after_take_profit(
+                    paper_db.MODE_LIVE, AI_STRATEGY_NAME, e["code"]
+                )
+            except Exception:
+                pass
+        try:
+            add_log(
+                f"AI风控 [{e['code']} {e['stock']}] {e.get('guard_reason', '')}："
+                f"卖出 {e['quantity']} 股",
+                "info",
+            )
+        except Exception:
+            pass
 
 
 def load_kline_before(code: str, trade_day: dt.date) -> pd.DataFrame:
@@ -2592,6 +2863,10 @@ def refresh_snapshots() -> None:
         snapshot = collect_watch_snapshot(*params)
         st.session_state["watch_snapshot"] = snapshot
         run_enabled_strategies(snapshot)
+        try:
+            run_ai_position_guards(snapshot)
+        except Exception:
+            pass
         _maybe_request_ai_advice(snapshot, index_snapshot)
 
 
@@ -3355,7 +3630,8 @@ def _paper_live_price_maps() -> tuple[dict, dict]:
 
 
 def _paper_holdings_table(positions: list[dict],
-                          prev_close_map: dict | None = None) -> None:
+                          prev_close_map: dict | None = None,
+                          show_ai_risk: bool = False) -> None:
     rows = []
     for idx, pos in enumerate(positions):
         qty = int(pos["quantity"])
@@ -3377,6 +3653,36 @@ def _paper_holdings_table(positions: list[dict],
         )
         bg = "#ffffff" if idx % 2 == 0 else "#fafbfc"
         td = f"padding:5px 8px;border-bottom:1px solid #f0f0f0;text-align:center;background:{bg}"
+        risk_cells = ""
+        if show_ai_risk:
+            stop_loss = to_float(pos.get("stop_loss"))
+            take_profit = to_float(pos.get("take_profit"))
+            horizon = str(pos.get("advice_horizon") or "")
+            advice_date = str(pos.get("advice_date") or "")[:10]
+            stop_txt = f"{stop_loss:.2f}" if stop_loss else "--"
+            tp_txt = f"{take_profit:.2f}" if take_profit else "--"
+            if stop_loss and last > 0:
+                dist = (last - stop_loss) / last * 100
+                dist_color = (
+                    DOWN_COLOR if dist <= 0
+                    else "#f59e0b" if dist < 3 else "#111111"
+                )
+                dist_txt = f"{dist:+.2f}%"
+            else:
+                dist_color = "#111111"
+                dist_txt = "--"
+            horizon_html = html.escape(horizon or "--")
+            if advice_date:
+                horizon_html += (
+                    f"<br><span style='color:#9ca3af;font-size:0.72rem'>"
+                    f"{html.escape(advice_date)}</span>"
+                )
+            risk_cells = (
+                f"<td style='{td}'>{stop_txt}</td>"
+                f"<td style='{td}'>{tp_txt}</td>"
+                f"<td style='{td}'>{horizon_html}</td>"
+                f"<td style='{td};color:{dist_color};font-weight:600'>{dist_txt}</td>"
+            )
         rows.append(
             f"<tr><td style='{td}'>{pos['code']}</td>"
             f"<td style='{td}'>{html.escape(str(pos['stock'] or ''))}</td>"
@@ -3385,14 +3691,14 @@ def _paper_holdings_table(positions: list[dict],
             f"<td style='{td};color:{today_color};font-weight:600'>"
             f"{today_pnl:+,.2f}</td>"
             f"<td style='{td}'>{market:,.2f}</td>"
-            f"<td style='{td};color:{color};font-weight:600'>{pnl:+,.2f}</td></tr>"
+            f"<td style='{td};color:{color};font-weight:600'>{pnl:+,.2f}</td>"
+            f"{risk_cells}</tr>"
         )
-    _paper_table(
-        ["代码", "股票", "持仓数量", "可用数量", "成本价", "最新价",
-         "今日盈亏", "市值", "浮动盈亏"],
-        rows,
-        scroll=False,
-    )
+    headers = ["代码", "股票", "持仓数量", "可用数量", "成本价", "最新价",
+               "今日盈亏", "市值", "浮动盈亏"]
+    if show_ai_risk:
+        headers += ["止损价", "止盈价", "建议周期", "距止损%"]
+    _paper_table(headers, rows, scroll=False)
 
 
 def _paper_orders_table(orders: list[dict], mode: str) -> None:
@@ -3486,7 +3792,10 @@ def render_paper_account(mode: str, strategy: str,
     )
 
     st.markdown("**持仓**")
-    _paper_holdings_table(positions, prev_close_map)
+    _paper_holdings_table(
+        positions, prev_close_map,
+        show_ai_risk=(strategy == AI_STRATEGY_NAME),
+    )
     st.markdown("**成交记录**")
     _paper_orders_table(orders, mode)
 
@@ -5439,11 +5748,76 @@ def _ai_exec_config() -> dict:
         "two_stage": _b("ai_two_stage", True),
         "dynamic_sizing": _b("ai_dynamic_sizing", True),
         "regime_filter": _b("ai_regime_filter", True),
+        "risk_flag_block": _b("ai_risk_flag_block", True),
         "max_position_pct": _f("ai_max_position_pct", 25.0, 5.0, 100.0) / 100.0,
         "max_daily_trades": int(_f("ai_max_daily_trades", 10, 1, 100)),
         "flip_cooldown_min": int(_f("ai_flip_cooldown_min", 60, 0, 240)),
         "base_position_pct": _f("ai_base_position_pct", 10.0, 2.0, 50.0) / 100.0,
+        "price_drift_pct": _f("ai_price_drift_pct", 3.0, 0.0, 20.0),
+        "take_profit_pct": _f("ai_take_profit_pct", 50.0, 10.0, 100.0) / 100.0,
+        "time_stop": _b("ai_time_stop", True),
+        "signal_max_age_min": int(_f("ai_signal_max_age_min", 0, 0, 480)),
     }
+
+
+_AI_RISK_BLOCK_KEYWORDS = (
+    "ST", "退市", "立案", "处罚", "停牌", "预亏", "下修", "财务造假", "重大违法",
+)
+_AI_RISK_HALF_KEYWORDS = (
+    "减持", "解禁", "连续涨停", "炸板", "流动性", "重大事件", "不确定",
+    "高波动", "数据缺失",
+)
+
+
+def _parse_horizon_days(horizon: str) -> int | None:
+    """把 T+1/T+3/T+5 等周期解析为交易日天数。"""
+    m = re.search(r"(\d+)", str(horizon or "").strip())
+    if not m:
+        return None
+    try:
+        v = int(m.group(1))
+    except Exception:
+        return None
+    if v <= 0 or v > 60:
+        return None
+    return v
+
+
+def _ai_risk_flag_effect(risk_flags) -> tuple[bool, float]:
+    """执行端 risk_flags 硬约束：返回 (是否禁止买入, 仓位缩放系数)。"""
+    flags = risk_flags if isinstance(risk_flags, list) else (
+        [risk_flags] if risk_flags else []
+    )
+    txt = " ".join(str(x) for x in flags).upper()
+    if not txt.strip():
+        return False, 1.0
+    if any(k.upper() in txt for k in _AI_RISK_BLOCK_KEYWORDS):
+        return True, 0.0
+    if any(k.upper() in txt for k in _AI_RISK_HALF_KEYWORDS):
+        return False, 0.5
+    return False, 1.0
+
+
+def _log_ai_exec_note(code: str, stock: str, action: str, message: str,
+                      throttle_sec: int = 300) -> None:
+    """把 AI 建议执行端被拦截/风控处理的原因写入系统日志（带节流防刷屏）。"""
+    try:
+        now = time.time()
+        store = st.session_state.setdefault("ai_exec_note_ts", {})
+        if not isinstance(store, dict):
+            store = {}
+            st.session_state["ai_exec_note_ts"] = store
+        key = (str(code), str(action), str(message)[:80])
+        if now - float(store.get(key, 0) or 0) < throttle_sec:
+            return
+        store[key] = now
+        if len(store) > 1000:
+            cutoff = now - throttle_sec
+            for k in [k for k, v in store.items() if float(v or 0) < cutoff]:
+                store.pop(k, None)
+        add_log(f"AI建议[{code} {stock}] {action}：{message}", "info")
+    except Exception:
+        pass
 
 
 def _read_ai_signals() -> dict:
@@ -5778,6 +6152,10 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                     ):
                         if pd.notna(pv) and pv > 0:
                             price_map[str(ck)] = float(pv)
+                # 记录建议生成时的参考价（执行端用于价格漂移/过期校验）
+                for ck, item in (advice or {}).items():
+                    if isinstance(item, dict):
+                        item["ref_price"] = price_map.get(str(ck))
                 try:
                     sent_now = _sentiment_score(
                         snap.get("breadth"),
@@ -5901,6 +6279,80 @@ def _load_advice_history() -> list[dict]:
         return out
     except Exception:
         return []
+
+
+def _append_risk_events(records: list[dict]) -> None:
+    if not records:
+        return
+    try:
+        AI_RISK_EVENTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with AI_RISK_EVENTS_FILE.open("a", encoding="utf-8") as f:
+            for rec in records:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _load_risk_events() -> list[dict]:
+    try:
+        if not AI_RISK_EVENTS_FILE.exists():
+            return []
+        out = []
+        for line in AI_RISK_EVENTS_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+        return out
+    except Exception:
+        return []
+
+
+def _compute_risk_event_stats():
+    """AI风控触发（止损/止盈/到期）统计：触发/成交/已实现盈亏/类型分布。"""
+    events = _load_risk_events()
+    if not events:
+        return None
+    by_kind = {}
+    filled = 0
+    realized_sum = 0.0
+    realized_n = 0
+    win_n = 0
+    for e in events[-1000:]:
+        kind = str(e.get("guard_kind") or "unknown")
+        k = by_kind.setdefault(
+            kind, {"total": 0, "filled": 0, "skipped": 0}
+        )
+        k["total"] += 1
+        if e.get("status") == "filled":
+            k["filled"] += 1
+            filled += 1
+            rp = e.get("realized_pnl")
+            try:
+                if rp is not None:
+                    rp_f = float(rp)
+                    realized_sum += rp_f
+                    realized_n += 1
+                    if rp_f > 0:
+                        win_n += 1
+            except Exception:
+                pass
+        else:
+            k["skipped"] += 1
+    return {
+        "total": sum(v["total"] for v in by_kind.values()),
+        "filled": filled,
+        "realized_sum": realized_sum,
+        "realized_n": realized_n,
+        "win_rate": (win_n / realized_n * 100) if realized_n else None,
+        "by_kind": by_kind,
+        "recent": events[-30:],
+    }
 
 
 _CONF_BUCKETS = ("<0.6", "0.6-0.7", "0.7-0.8", "≥0.8")
@@ -6571,6 +7023,108 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             st.caption(f"参考资讯 {len(refs)} 条")
 
 
+def _render_risk_events(name_map: dict) -> None:
+    """展示最近的 AI 风控触发记录（止损/止盈/到期）。"""
+    events = _load_risk_events()
+    with st.expander("🛡️ AI风控触发记录（自动止损/止盈/到期）", expanded=False):
+        if not events:
+            st.caption(
+                "暂无触发记录（AI建议持仓触发止损/止盈/到期后会记录在此）。"
+            )
+            return
+        kind_labels = {
+            "stop_loss": "止损/失效",
+            "take_profit": "压力位止盈",
+            "time_stop": "到期时间止损",
+        }
+
+        def _fnum(v, d=2):
+            try:
+                return f"{float(v):.{d}f}"
+            except Exception:
+                return "--"
+
+        stats = _compute_risk_event_stats()
+        if stats:
+            parts = []
+            for k, v in stats.get("by_kind", {}).items():
+                parts.append(
+                    f"{kind_labels.get(k, k)} 触发{v['total']}/成交{v['filled']}"
+                )
+            st.caption(
+                f"累计触发 {stats['total']} 次，成交 {stats['filled']} 次"
+                + ("；" + "；".join(parts) if parts else "")
+            )
+        rows_html = []
+        for e in reversed(events[-30:]):
+            kind = kind_labels.get(
+                str(e.get("guard_kind")), str(e.get("guard_kind") or "--")
+            )
+            filled_now = e.get("status") == "filled"
+            price_txt = _fnum(
+                e.get("fill_price") if filled_now else e.get("trigger_price")
+            )
+            qty_val = e.get("fill_qty") if filled_now else e.get("signal_qty")
+            if filled_now:
+                status_html = (
+                    f"<span style='color:{UP_COLOR};font-weight:600'>成交</span>"
+                )
+                rp = e.get("realized_pnl")
+                try:
+                    if rp is not None:
+                        rp_f = float(rp)
+                        rp_color = (
+                            UP_COLOR if rp_f > 0
+                            else DOWN_COLOR if rp_f < 0 else "#374151"
+                        )
+                        status_html += (
+                            f"<br><span style='color:{rp_color};font-weight:600'>"
+                            f"盈亏 {rp_f:+,.2f}</span>"
+                        )
+                except Exception:
+                    pass
+            else:
+                status_html = (
+                    f"<span style='color:#9ca3af'>未成交："
+                    f"{html.escape(str(e.get('skip_reason') or '--'))}</span>"
+                )
+            code_e = str(e.get("code") or "")
+            stock_txt = (
+                f"{code_e} {e.get('stock') or name_map.get(code_e, '')}".strip()
+            )
+            rows_html.append(
+                "<tr>"
+                f"<td>{html.escape(str(e.get('datetime') or e.get('date') or '--'))}</td>"
+                f"<td>{html.escape(stock_txt)}</td>"
+                f"<td>{html.escape(kind)}</td>"
+                f"<td>{html.escape(str(e.get('guard_reason') or ''))}</td>"
+                f"<td style='text-align:center'>{price_txt}</td>"
+                f"<td style='text-align:center'>{qty_val if qty_val is not None else '--'}</td>"
+                f"<td>{status_html}</td>"
+                "</tr>"
+            )
+        table_html = (
+            "<style>"
+            ".ai-risk-table{width:100%;border-collapse:collapse;table-layout:fixed;"
+            "font-size:0.84rem;line-height:1.5;}"
+            ".ai-risk-table th,.ai-risk-table td{border:1px solid #e5e7eb;"
+            "padding:6px 8px;vertical-align:top;text-align:left;"
+            "white-space:normal;word-break:break-word;overflow-wrap:anywhere;}"
+            ".ai-risk-table th{background:#f3f4f6;color:#374151;font-weight:600;}"
+            "</style>"
+            "<table class='ai-risk-table'>"
+            "<colgroup><col style='width:14%'><col style='width:13%'>"
+            "<col style='width:9%'><col style='width:30%'>"
+            "<col style='width:8%'><col style='width:8%'>"
+            "<col style='width:18%'></colgroup>"
+            "<thead><tr><th>时间</th><th>股票</th><th>类型</th><th>触发原因</th>"
+            "<th>价格</th><th>股数</th><th>结果</th></tr></thead><tbody>"
+            + "".join(rows_html)
+            + "</tbody></table>"
+        )
+        st.markdown(table_html, unsafe_allow_html=True)
+
+
 def _render_hit_stat_table(title: str, by_group: dict) -> None:
     """展示分维度命中率表格（T+1/T+5/T+20 命中率与 T+5 平均方向超额）。"""
     rows = []
@@ -6676,6 +7230,16 @@ def page_ai() -> None:
                 value=bool(cur_exec_cfg["two_stage"]),
                 key="ai_two_stage_input",
             )
+            risk_block_val = a1.checkbox(
+                "risk_flags 执行端硬约束（高等级禁止买入/其他减半）",
+                value=bool(cur_exec_cfg["risk_flag_block"]),
+                key="ai_risk_flag_block_input",
+            )
+            time_stop_val = a1.checkbox(
+                "到期时间止损（超过 horizon 周期自动平仓）",
+                value=bool(cur_exec_cfg["time_stop"]),
+                key="ai_time_stop_input",
+            )
             base_pos_val = a2.number_input(
                 "单笔基础仓位（%）", min_value=2.0, max_value=50.0,
                 value=float(round(cur_exec_cfg["base_position_pct"] * 100)),
@@ -6696,6 +7260,21 @@ def page_ai() -> None:
                 value=int(cur_exec_cfg["flip_cooldown_min"]),
                 step=5, key="ai_flip_cool_input",
             )
+            price_drift_val = a2.number_input(
+                "信号最大价格偏离（%，0=关闭）", min_value=0.0, max_value=20.0,
+                value=float(cur_exec_cfg["price_drift_pct"]),
+                step=0.5, key="ai_price_drift_input",
+            )
+            take_profit_val = a2.number_input(
+                "压力位止盈比例（%）", min_value=10.0, max_value=100.0,
+                value=float(round(cur_exec_cfg["take_profit_pct"] * 100)),
+                step=10.0, key="ai_take_profit_input",
+            )
+            signal_age_val = a2.number_input(
+                "建议有效期（分钟，0=自动2×间隔）", min_value=0, max_value=480,
+                value=int(cur_exec_cfg["signal_max_age_min"]),
+                step=10, key="ai_signal_age_input",
+            )
         if st.button("保存 AI建议策略设置", key="save_ai_strategy_cfg"):
             try:
                 save_ai_config({
@@ -6705,10 +7284,15 @@ def page_ai() -> None:
                     "ai_two_stage": bool(two_stage_on_val),
                     "ai_regime_filter": bool(regime_on_val),
                     "ai_dynamic_sizing": bool(dynamic_on_val),
+                    "ai_risk_flag_block": bool(risk_block_val),
+                    "ai_time_stop": bool(time_stop_val),
                     "ai_base_position_pct": float(base_pos_val),
                     "ai_max_position_pct": float(max_pos_val),
                     "ai_max_daily_trades": int(max_daily_val),
                     "ai_flip_cooldown_min": int(flip_cool_val),
+                    "ai_price_drift_pct": float(price_drift_val),
+                    "ai_take_profit_pct": float(take_profit_val),
+                    "ai_signal_max_age_min": int(signal_age_val),
                 })
                 st.success(
                     f"已保存：每 {int(interval_val)} 分钟请求一次，"
@@ -6776,6 +7360,37 @@ def page_ai() -> None:
                     advice_stats.get("by_consensus"),
                 )
 
+    try:
+        risk_stats = _compute_risk_event_stats()
+    except Exception:
+        risk_stats = None
+    if risk_stats:
+        with st.container(border=True):
+            st.subheader("AI风控执行统计（自动止损/止盈/到期）")
+            rc = st.columns(4)
+            rc[0].metric("触发次数", f"{risk_stats['total']}")
+            rc[1].metric("成交笔数", f"{risk_stats['filled']}")
+            rc[2].metric(
+                "合计已实现盈亏", f"{risk_stats['realized_sum']:+,.2f}"
+            )
+            wr = risk_stats.get("win_rate")
+            rc[3].metric(
+                "盈利笔数占比", f"{wr:.1f}%" if wr is not None else "--"
+            )
+            kind_labels = {
+                "stop_loss": "止损/失效",
+                "take_profit": "压力位止盈",
+                "time_stop": "到期时间止损",
+            }
+            parts = []
+            for k, v in risk_stats.get("by_kind", {}).items():
+                parts.append(
+                    f"{kind_labels.get(k, k)}：触发{v['total']}次/"
+                    f"成交{v['filled']}次/未成交{v['skipped']}次"
+                )
+            if parts:
+                st.caption("；".join(parts))
+
     st.divider()
     codes = list(st.session_state.get("watchlist", []))
     if not codes:
@@ -6788,6 +7403,7 @@ def page_ai() -> None:
         name_map = {}
 
     _render_latest_ai_advice(name_map)
+    _render_risk_events(name_map)
 
     st.subheader("选择要分析的股票")
     if not isinstance(st.session_state.get("ai_selected_codes"), set):
@@ -7203,7 +7819,11 @@ def page_help() -> None:
 - 情绪极端过滤（默认开启）：市场情绪综合分 ≤25 或 ≥80 暂停 AI 建议买入（只允许卖出/减仓）；25~35 或 75~80 买入仓位打5折。
 - 反向信号冷却（默认60分钟）：同一股票最近成交方向与当前信号相反且未过冷却时间时跳过，避免来回反向。
 - 每日最大交易次数（默认10次）：当日 AI建议策略成交笔数达到上限后不再开新仓/交易。
+- 止损/止盈/时间止损：AI建议买入成交后记录建议的止损价/压力位/周期；盘中跌破止损价自动卖出全部可用，达到压力位按比例（默认50%）部分止盈并上移止损保本，超过 horizon 周期到期平仓（可关闭）。
+- 过期与漂移校验：建议生成时记录参考价，执行时现价偏离参考价超过阈值（默认3%）、或买入建议已跌破止损/失效价则跳过；建议有效期默认2×请求间隔（至少60分钟）。
+- risk_flags 执行端硬约束：高等级风险（ST/退市、立案处罚、停牌、业绩预亏/下修）禁止买入，其他风险（减持/解禁、连续涨停高位/炸板、流动性不足、重大事件不确定、高波动、数据缺失）买入仓位减半。
 - 回放账本跳过 AI建议；实时账本仍遵循涨停无法买入、跌停无法卖出、T+1。
+- 展示：AI建议持仓表新增「止损价/止盈价/建议周期/距止损%」列；AI分析页显示「AI风控触发记录」和「AI风控执行统计」；系统日志记录 AI 建议被拦截原因（同一原因5分钟内节流）。
 """
         )
 
@@ -7316,7 +7936,10 @@ def page_help() -> None:
 - **反向信号冷却**（默认60分钟）：同一股票最近成交方向与当前信号相反且未过冷却时间时跳过，避免频繁反向。
 - **每日最大交易次数**（默认10次）：当日 AI建议策略成交笔数达到上限后不再新增交易。
 - **单股最大仓位**（默认25%）：按账户总权益计算现有持仓市值，剩余空间不足100股则跳过买入。
-- **动态仓位**（默认开启）：目标买入金额 = 账户权益 × 单笔基础仓位（默认10%）× 置信度因子（0.4~1.5）× 波动率因子（35%/20日年化波动率，限制0.4~1.2）× 情绪因子（1.0或0.5）；再受单股最大仓位剩余空间与可用资金98%限制，按100股向下取整。
+- **动态仓位**（默认开启）：目标买入金额 = 账户权益 × 单笔基础仓位（默认10%）× 置信度因子（0.4~1.5）× 波动率因子（35%/20日年化波动率，限制0.4~1.2）× 情绪因子（1.0或0.5）× 风险因子（1.0或0.5）；再受单股最大仓位剩余空间与可用资金98%限制，按100股向下取整。
+- **止损/失效价自动执行**（默认开启）：买入成交后把建议的 `stop_loss`（缺失时用 `support`）写入持仓；盘中最新价 ≤ 止损价 → 自动卖出全部可用股数；若达到 `resistance` 压力位 → 按止盈比例（默认50%）部分止盈，并把止损上移到成本价保本；超过 `horizon`（T+1/T+3/T+5）仍持有 → 到期时间止损（可关闭）。
+- **过期与价格漂移校验**（默认开启）：建议生成时记录参考价；执行时若现价相对参考价偏离超过阈值（默认3%）或买入建议已跌破止损/失效价 → 跳过该信号；建议有效期默认为 2×请求间隔（至少60分钟，可配置）。
+- **risk_flags 执行端硬约束**（默认开启）：命中 ST/退市、立案/处罚、停牌、业绩预亏/下修等 → 禁止买入；大额减持/解禁、连续涨停高位/炸板、流动性不足、重大事件不确定、高波动、数据缺失等 → 买入仓位减半（可关闭）。
 - 交易规则仍遵循：A股 T+1、涨停无法买入/跌停无法卖出、同一策略+股票+方向+交易日只成交一次、交易费用与滑点。
 - 手动 AI分析仅生成报告，不直接下单。
 
@@ -7332,6 +7955,9 @@ def page_help() -> None:
 - **最近一次 AI建议**：结构化表格（方向/置信度/周期/支撑/压力/止损/风险标记/依据/理由）及生成时间、版本、参考资讯条数。
 - **分析素材预览**：勾选后展开查看所选股票的周线趋势、关键价位/ATR/缺口、行业与概念排名、龙虎榜机构席位、业绩预告/股东户数/解禁。
 - **AI建议命中率统计**：总体及分维度表格。
+- **AI风控执行统计**：自动止损/止盈/到期的触发次数、成交笔数、合计已实现盈亏、盈利笔数占比与类型分布。
+- **AI风控触发记录**：折叠区展示最近30条止损/止盈/到期触发记录（价格、股数、成交/未成交原因、已实现盈亏）。
+- 模拟盘 AI建议账户的持仓表显示「止损价 / 止盈价 / 建议周期 / 距止损%」；系统日志会记录 AI 建议被拦截原因（价格偏离、risk_flags 禁止/减半、情绪极端、冷却、日上限、仓位不足等，同一原因5分钟内节流）。
 - 参数在「AI建议策略设置」及「执行端风控与仓位参数（高级）」中调整。
 
 > 说明：以上分析与建议均由模型依据给定数据生成，可能存在误差，仅供研究与模拟盘测试参考，不构成投资建议。
