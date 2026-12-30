@@ -6752,6 +6752,33 @@ def page_ai() -> None:
     if not isinstance(st.session_state.get("ai_selected_codes"), set):
         st.session_state["ai_selected_codes"] = set()
     saved_selected = st.session_state["ai_selected_codes"]
+    current_selected = {
+        c for c in codes
+        if bool(st.session_state.get(f"ai_pick_{c}", c in saved_selected))
+    }
+
+    def _on_ai_select_all_change():
+        val = bool(st.session_state.get("ai_select_all", False))
+        all_codes = list(st.session_state.get("watchlist", []))
+        for c_all in all_codes:
+            st.session_state[f"ai_pick_{c_all}"] = val
+        st.session_state["ai_selected_codes"] = set(all_codes) if val else set()
+
+    select_col, count_col = st.columns([1, 3])
+    st.session_state["ai_select_all"] = (
+        bool(codes) and len(current_selected) == len(codes)
+    )
+    with select_col:
+        st.checkbox(
+            "全选", key="ai_select_all",
+            on_change=_on_ai_select_all_change,
+        )
+    with count_col:
+        st.caption(
+            f"已选 {len(current_selected)} / {len(codes)} 只"
+            + ("（点击全选可一次勾选/取消全部）" if codes else "")
+        )
+
     selected = []
     cols = st.columns(3)
     for i, code in enumerate(codes):
