@@ -6752,9 +6752,12 @@ def page_ai() -> None:
     if not isinstance(st.session_state.get("ai_selected_codes"), set):
         st.session_state["ai_selected_codes"] = set()
     saved_selected = st.session_state["ai_selected_codes"]
+    for _code_init in codes:
+        _pick_key = f"ai_pick_{_code_init}"
+        if _pick_key not in st.session_state:
+            st.session_state[_pick_key] = _code_init in saved_selected
     current_selected = {
-        c for c in codes
-        if bool(st.session_state.get(f"ai_pick_{c}", c in saved_selected))
+        c for c in codes if bool(st.session_state.get(f"ai_pick_{c}"))
     }
 
     def _on_ai_select_all_change():
@@ -6784,9 +6787,7 @@ def page_ai() -> None:
     for i, code in enumerate(codes):
         label = f"{name_map.get(code) or code}（{code}）"
         with cols[i % 3]:
-            checked = st.checkbox(
-                label, value=(code in saved_selected), key=f"ai_pick_{code}",
-            )
+            checked = st.checkbox(label, key=f"ai_pick_{code}")
             if checked:
                 selected.append(code)
     st.session_state["ai_selected_codes"] = set(selected)
