@@ -42,8 +42,8 @@ def _interval_minutes() -> int:
     return max(5, min(240, value))
 
 
-def ai_signal(df=None, code: str | None = None):
-    """按股票代码读取当日有效的 AI 建议：买/卖 且置信度达标才返回信号。"""
+def ai_signal_detail(df=None, code: str | None = None) -> dict | None:
+    """按股票代码读取当日有效的 AI 建议详情（买/卖 且置信度达标）。"""
     if not code:
         return None
     try:
@@ -73,4 +73,24 @@ def ai_signal(df=None, code: str | None = None):
         return None
     if confidence < _confidence_threshold():
         return None
-    return action
+    return {
+        "action": action,
+        "confidence": confidence,
+        "horizon": item.get("horizon") or "",
+        "support": item.get("support"),
+        "resistance": item.get("resistance"),
+        "stop_loss": item.get("stop_loss"),
+        "risk_flags": item.get("risk_flags") or [],
+        "evidence": item.get("evidence") or [],
+        "reason": item.get("reason") or "",
+        "prompt_version": data.get("prompt_version") or "",
+        "model": data.get("model") or "",
+        "two_stage": data.get("two_stage"),
+        "generated_at": data.get("generated_at") or "",
+    }
+
+
+def ai_signal(df=None, code: str | None = None):
+    """按股票代码读取当日有效的 AI 建议：买/卖 且置信度达标才返回信号。"""
+    detail = ai_signal_detail(df, code)
+    return detail["action"] if detail else None

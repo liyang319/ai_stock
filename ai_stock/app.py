@@ -172,6 +172,9 @@ AI_HISTORY_FILE = Path(
         "AI_SIGNALS_HISTORY_FILE", Path(__file__).with_name("ai_signals_history.jsonl")
     )
 )
+AI_PROMPT_VERSION = "v5-structured-risk"
+AI_REVIEW_PROMPT_VERSION = "risk-v1"
+AI_MODEL_NAME = "deepseek-chat"
 
 
 def normalize_code(raw: str) -> str:
@@ -263,12 +266,14 @@ def fmt_market_cap(value_yi) -> str:
     return f"{value_yi:.0f}亿"
 
 
-def _call_with_timeout(fn, timeout: float, default=None, ctx=None):
+def _call_with_timeout(fn, timeout: float, default=None, ctx=None,
+                       source: str | None = None):
     """在带超时的守护子线程中执行 fn；超时或异常返回 default。
 
-    用于防止某些网络/第三方接口无超时导致后台任务永久卡住。
+    用于防止某些网络/第三方接口无超时导致后台任务永久卡住；
+    可选 source 记录该数据源的成功/失败/超时次数。
     """
-    result = {"done": False, "value": default}
+    result = {"done": False, "value": default, "error": False, "err": ""}
 
     def target():
         if ctx is not None:
@@ -279,13 +284,25 @@ def _call_with_timeout(fn, timeout: float, default=None, ctx=None):
                 pass
         try:
             result["value"] = fn()
-        except Exception:
+        except Exception as exc:
             result["value"] = default
+            result["error"] = True
+            result["err"] = str(exc)[:120]
         result["done"] = True
 
     t = threading.Thread(target=target, daemon=True)
     t.start()
     t.join(timeout)
+    if source:
+        try:
+            if not result["done"]:
+                news_context.record_source_stat(source, "timeout")
+            elif result["error"]:
+                news_context.record_source_stat(source, "fail", result.get("err", ""))
+            else:
+                news_context.record_source_stat(source, "ok")
+        except Exception:
+            pass
     return result["value"] if result["done"] else default
 
 
@@ -653,11 +670,12 @@ def get_sector_rank() -> pd.DataFrame:
 def get_limit_stats() -> dict | None:
     """涨跌停/炸板/连板高度/晋级率（东财涨停、跌停、炸板、昨日涨停池）。"""
     trade_date = dt.date.today().strftime("%Y%m%d")
-    zt = _call_with_timeout(lambda: ak.stock_zt_pool_em(date=trade_date), 12, None)
-    dt_pool = _call_with_timeout(lambda: ak.stock_zt_pool_dtgc_em(date=trade_date), 12, None)
-    zb = _call_with_timeout(lambda: ak.stock_zt_pool_zbgc_em(date=trade_date), 12, None)
+    zt = _call_with_timeout(lambda: ak.stock_zt_pool_em(date=trade_date), 12, None, source="limit_up_pool")
+    dt_pool = _call_with_timeout(lambda: ak.stock_zt_pool_dtgc_em(date=trade_date), 12, None, source="limit_down_pool")
+    zb = _call_with_timeout(lambda: ak.stock_zt_pool_zbgc_em(date=trade_date), 12, None, source="limit_broken_pool")
     prev_pool = _call_with_timeout(
-        lambda: ak.stock_zt_pool_previous_em(date=trade_date), 12, None
+        lambda: ak.stock_zt_pool_previous_em(date=trade_date), 12, None,
+        source="limit_prev_pool",
     )
     limit_up = 0 if zt is None else len(zt)
     limit_down = 0 if dt_pool is None else len(dt_pool)
@@ -807,6 +825,7 @@ def get_intraday(symbol: str) -> pd.DataFrame:
         lambda: ak.stock_zh_a_minute(symbol=with_prefix(symbol), period="1", adjust=""),
         10,
         None,
+        source="intraday_minute",
     )
     if df is None or df.empty:
         return pd.DataFrame()
@@ -1173,7 +1192,7 @@ def get_index_kline(kind: str, symbol: str, days: int = 240) -> pd.DataFrame:
         return None
 
     try:
-        df = _call_with_timeout(_fetch, 20, None)
+        df = _call_with_timeout(_fetch, 20, None, source="index_kline")
     except Exception:
         return pd.DataFrame()
     if df is None or (hasattr(df, "empty") and df.empty):
@@ -1996,14 +2015,66 @@ def run_enabled_strategies(snapshot: dict) -> None:
     if not enabled:
         return
 
+    ai_enabled = AI_STRATEGY_NAME in enabled
+    ai_cfg = _ai_exec_config() if ai_enabled else {}
+    ai_conf_threshold = _ai_settings()[1] if ai_enabled else 0.6
+    ai_sentiment = None
+    if ai_enabled and ai_cfg.get("regime_filter"):
+        idx_snap = st.session_state.get("index_snapshot") or {}
+        if idx_snap:
+            try:
+                ai_sentiment = _sentiment_score(
+                    idx_snap.get("breadth"),
+                    idx_snap.get("market_amount_vs_ma5"),
+                    idx_snap.get("market_amount_vs_ma20"),
+                    idx_snap.get("limit_stats"),
+                    idx_snap.get("main_flow"),
+                    idx_snap.get("market_amount"),
+                )
+            except Exception:
+                ai_sentiment = None
+    ai_today_count = 0
+    ai_account = None
+    ai_positions = {}
+    if ai_enabled:
+        try:
+            _today = dt.datetime.now().strftime("%Y-%m-%d")
+            ai_today_count = int(
+                paper_db.count_orders(
+                    paper_db.MODE_LIVE, AI_STRATEGY_NAME, _today
+                )
+            )
+        except Exception:
+            ai_today_count = 0
+        try:
+            ai_account = paper_db.get_account(
+                paper_db.MODE_LIVE, AI_STRATEGY_NAME
+            )
+        except Exception:
+            ai_account = None
+        try:
+            ai_positions = {
+                str(p.get("code")): p
+                for p in paper_db.get_positions(
+                    paper_db.MODE_LIVE, AI_STRATEGY_NAME
+                )
+            }
+        except Exception:
+            ai_positions = {}
+
     for strategy, signal_fn in STRATEGY_RUNNERS.items():
         if strategy not in enabled:
             continue
         for code in codes:
+            ai_detail = None
             try:
                 daily = load_kline(code, "日K", "6个月")
                 if strategy == AI_STRATEGY_NAME:
-                    action = signal_fn(daily, code=code)
+                    ai_detail = strategy_ai.ai_signal_detail(daily, code=code)
+                    action = (
+                        ai_detail.get("action")
+                        if isinstance(ai_detail, dict) else None
+                    )
                 else:
                     action = signal_fn(daily)
             except Exception:
@@ -2014,12 +2085,141 @@ def run_enabled_strategies(snapshot: dict) -> None:
             signal_key = f"{strategy}-{code}-{action}-{bar_date}"
             if signal_key in seen:
                 continue
+
+            ai_qty_override = None
+            use_entry_qty = False
+            if strategy == AI_STRATEGY_NAME and isinstance(ai_detail, dict):
+                # 9.1 每日最大交易次数
+                max_daily = int(ai_cfg.get("max_daily_trades") or 0)
+                if max_daily > 0 and ai_today_count >= max_daily:
+                    continue
+                # 9.2 同一股票反向信号冷却（冷却期内不反向）
+                cool_min = int(ai_cfg.get("flip_cooldown_min") or 0)
+                if cool_min > 0:
+                    try:
+                        last_order = paper_db.get_last_order(
+                            paper_db.MODE_LIVE, AI_STRATEGY_NAME, code
+                        )
+                        if last_order and last_order.get("action") != action:
+                            created = str(last_order.get("created_at") or "")
+                            try:
+                                last_dt = dt.datetime.strptime(
+                                    created, "%Y-%m-%d %H:%M:%S"
+                                )
+                            except Exception:
+                                last_dt = None
+                            if (
+                                last_dt
+                                and (dt.datetime.now() - last_dt).total_seconds()
+                                < cool_min * 60
+                            ):
+                                continue
+                    except Exception:
+                        pass
+                # 9.3 情绪极端过滤：极端低迷/过热暂停买入，只允许卖出/减仓
+                regime_scale = 1.0
+                if ai_cfg.get("regime_filter") and ai_sentiment and action == "买":
+                    sc = int(ai_sentiment.get("score", 50))
+                    if sc <= 25 or sc >= 80:
+                        continue
+                    if sc <= 35 or sc >= 75:
+                        regime_scale = 0.5
+
+                # 9.4 / 10 单股最大仓位 + 动态仓位（置信度 × 波动率 × 情绪）
+                if action == "买":
+                    px = None
+                    if not spot.empty and "最新价" in spot.columns:
+                        sr = spot[spot["代码"].astype(str) == code]
+                        if not sr.empty:
+                            px = to_float(sr.iloc[0].get("最新价"))
+                    if not px:
+                        px = to_float(daily["收盘"].iloc[-1])
+                    if not px or px <= 0:
+                        continue
+                    try:
+                        settings_now = paper_db.get_settings()
+                    except Exception:
+                        settings_now = {}
+                    cash_now = (
+                        float(ai_account.get("cash") or 0)
+                        if ai_account else 0.0
+                    )
+                    pos_val = 0.0
+                    for p in ai_positions.values():
+                        try:
+                            pos_val += float(p.get("quantity") or 0) * float(
+                                p.get("last_price") or p.get("avg_cost") or 0
+                            )
+                        except Exception:
+                            pass
+                    equity = cash_now + pos_val
+                    if equity <= 0:
+                        equity = float(settings_now.get("initial_cash") or 0)
+                    if equity <= 0:
+                        continue
+                    cur_pos = ai_positions.get(str(code))
+                    cur_val = 0.0
+                    if cur_pos:
+                        try:
+                            cur_val = float(cur_pos.get("quantity") or 0) * float(
+                                cur_pos.get("last_price")
+                                or cur_pos.get("avg_cost") or 0
+                            )
+                        except Exception:
+                            cur_val = 0.0
+                    max_val = float(ai_cfg.get("max_position_pct", 0.25)) * equity
+                    room = max_val - cur_val
+                    if room < px * 100:
+                        continue  # 单股仓位已达上限或空间不足100股
+                    if ai_cfg.get("dynamic_sizing"):
+                        conf = float(ai_detail.get("confidence") or 0)
+                        if ai_conf_threshold < 1:
+                            conf_scale = (
+                                0.5 + (conf - ai_conf_threshold)
+                                / (1 - ai_conf_threshold)
+                            )
+                        else:
+                            conf_scale = 1.0
+                        conf_scale = min(max(conf_scale, 0.4), 1.5)
+                        vol_scale = 1.0
+                        try:
+                            rets = (
+                                pd.to_numeric(daily["收盘"], errors="coerce")
+                                .pct_change().tail(20).dropna()
+                            )
+                            if len(rets) >= 10:
+                                vol = float(
+                                    rets.std(ddof=0) * np.sqrt(252) * 100
+                                )
+                                if vol > 0:
+                                    vol_scale = min(max(35.0 / vol, 0.4), 1.2)
+                        except Exception:
+                            pass
+                        target_pct = (
+                            float(ai_cfg.get("base_position_pct", 0.10))
+                            * conf_scale * vol_scale * regime_scale
+                        )
+                        cash_cap = (
+                            cash_now * 0.98 if cash_now > 0
+                            else target_pct * equity
+                        )
+                        target_amt = min(target_pct * equity, room, cash_cap)
+                        qty = int(target_amt / px / 100) * 100
+                    else:
+                        qty = int(settings_now.get("buy_qty") or 500) // 100 * 100
+                        qty = min(qty, int(room / px / 100) * 100)
+                        if cash_now > 0:
+                            qty = min(qty, int(cash_now * 0.98 / px / 100) * 100)
+                    if qty < 100:
+                        continue
+                    ai_qty_override = qty
+                    use_entry_qty = True
+
             seen.add(signal_key)
             now_dt = dt.datetime.now()
             now = now_dt.strftime("%H:%M:%S")
             trade_date = now_dt.strftime("%Y-%m-%d")
             stock_name = names.get(code, code)
-            # 当天已记录（启动回填或本会话已打印）则跳过，避免重复日志/入库
             logged_keys = st.session_state.setdefault("logged_trade_keys", set())
             trade_key = (strategy, stock_name, action, trade_date, SOURCE_LIVE)
             if trade_key in logged_keys:
@@ -2032,18 +2232,36 @@ def run_enabled_strategies(snapshot: dict) -> None:
                     spot_row = spot[spot["代码"].astype(str) == code]
                     if not spot_row.empty:
                         prev_close_value = to_float(spot_row.iloc[0].get("昨收"))
-                trade_entries.append({
+                entry = {
                     "strategy": strategy,
                     "code": code,
                     "prev_close": prev_close_value,
                     "stock": stock_name,
                     "action": action,
                     "price": price,
-                    "quantity": SIGNAL_QUANTITY,
+                    "quantity": ai_qty_override if use_entry_qty else SIGNAL_QUANTITY,
                     "time": now,
                     "date": trade_date,
                     "source": SOURCE_LIVE,
-                })
+                }
+                if strategy == AI_STRATEGY_NAME:
+                    entry["use_entry_qty"] = bool(use_entry_qty)
+                    if isinstance(ai_detail, dict):
+                        entry["confidence"] = ai_detail.get("confidence")
+                        entry["horizon"] = ai_detail.get("horizon")
+                        entry["risk_flags"] = ai_detail.get("risk_flags") or []
+                    ai_today_count += 1
+                    if ai_account is not None and use_entry_qty and ai_qty_override:
+                        try:
+                            ai_account = dict(ai_account)
+                            ai_account["cash"] = max(
+                                float(ai_account.get("cash") or 0)
+                                - price * ai_qty_override,
+                                0.0,
+                            )
+                        except Exception:
+                            pass
+                trade_entries.append(entry)
 
     if trade_entries:
         if st.session_state.get("sim_running"):
@@ -3846,16 +4064,17 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 news_context.prefetch_stock_extras(selected)
             except Exception:
                 pass
-            snap = snapshot or _call_with_timeout(collect_index_snapshot, 35, {}, ctx)
-            spot = _call_with_timeout(get_a_spot, 15, pd.DataFrame(), ctx)
-            flow = _call_with_timeout(get_fund_flow, 15, pd.DataFrame(), ctx)
+            snap = snapshot or _call_with_timeout(collect_index_snapshot, 35, {}, ctx, source="market_snapshot")
+            spot = _call_with_timeout(get_a_spot, 15, pd.DataFrame(), ctx, source="spot")
+            flow = _call_with_timeout(get_fund_flow, 15, pd.DataFrame(), ctx, source="fund_flow")
             cap_map, main_map, val_map = _call_with_timeout(
-                get_tencent_metrics, 15, ({}, {}, {}), ctx
+                get_tencent_metrics, 15, ({}, {}, {}), ctx, source="tencent_metrics"
             )
             prev5_map, prev_day_map = {}, {}
             for c in selected:
                 vols = _call_with_timeout(
-                    lambda c=c: _recent_prior_volumes(c, 5), 12, [], ctx
+                    lambda c=c: _recent_prior_volumes(c, 5), 12, [], ctx,
+                    source="daily_kline",
                 )
                 prev5_map[c] = sum(vols) / len(vols) if vols else None
                 prev_day_map[c] = vols[0] if vols else None
@@ -3872,6 +4091,7 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                     30,
                     f"### {c} {nm}\n（行情上下文获取超时）",
                     ctx,
+                    source="stock_context",
                 )
                 stock_texts.append(txt)
             references = []
@@ -3887,7 +4107,7 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                     return m_news, items, refs
 
                 m_news, s_news, refs = _call_with_timeout(
-                    _build_news, 45, ("", [], []), ctx
+                    _build_news, 45, ("", [], []), ctx, source="news_bundle"
                 )
                 if m_news:
                     market_text = market_text + "\n\n" + m_news
@@ -3897,27 +4117,35 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                         for extra, txt in zip(s_news, stock_texts)
                     ]
                 references = refs or []
+            dq = news_context.build_data_quality_text()
+            if dq:
+                market_text = market_text + "\n\n" + dq
+            market_text = _compact_context_text(market_text, 6000)
+            stock_texts = [_compact_context_text(t, 4200) for t in stock_texts]
             prompt = _build_ai_prompt(market_text, stock_texts)
             result = _call_deepseek(api_key, prompt)
-            try:
-                review_prompt = _build_ai_review_prompt(
-                    market_text, stock_texts, result
-                )
-                review = _call_deepseek(
-                    api_key, review_prompt,
-                    system=(
-                        "你是严谨的A股分析审校助手，只依据给定数据核对与挑错，"
-                        "不臆造信息。"
-                    ),
-                )
-                if review and review.strip():
-                    result = (
-                        result.rstrip()
-                        + "\n\n---\n### 🔍 第二阶段复核（审校意见）\n\n"
-                        + review.strip()
+            review_used = False
+            if _ai_two_stage_enabled():
+                try:
+                    review_used = True
+                    review_prompt = _build_ai_review_prompt(
+                        market_text, stock_texts, result
                     )
-            except Exception:
-                pass
+                    review = _call_deepseek(
+                        api_key, review_prompt,
+                        system=(
+                            "你是严谨的A股分析审校助手，只依据给定数据核对与挑错，"
+                            "不臆造信息。"
+                        ),
+                    )
+                    if review and review.strip():
+                        result = (
+                            result.rstrip()
+                            + "\n\n---\n### 🔍 第二阶段复核（审校意见）\n\n"
+                            + review.strip()
+                        )
+                except Exception:
+                    pass
             job = _read_ai_job()
             if job.get("id") == job_id:
                 job.update({
@@ -3925,6 +4153,9 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                     "result": result,
                     "error": "",
                     "references": references,
+                    "prompt_version": AI_PROMPT_VERSION,
+                    "model": AI_MODEL_NAME,
+                    "two_stage": review_used,
                     "finished_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 })
                 _write_ai_job(job)
@@ -4086,7 +4317,7 @@ def _ths_industry_changes(ths_name: str):
             symbol=ths_name, start_date=start, end_date=end
         )
 
-    df = _call_with_timeout(_fetch, 10, None)
+    df = _call_with_timeout(_fetch, 10, None, source="ths_industry_index")
     if df is None or df.empty or "收盘价" not in df.columns:
         return (None, None)
     try:
@@ -4935,6 +5166,39 @@ def _market_ai_context(snapshot: dict) -> str:
     return "\n".join(lines)
 
 
+_HIGH_PRIORITY_MARKERS = (
+    "###", "【时间与数据说明", "【数据源可靠性", "【当前模拟盘状态",
+    "实时：", "量能：", "资金：", "估值：", "盘中特征：", "今日涨跌停状态：",
+    "日K技术", "技术指标：", "均线形态：", "周线趋势：", "关键价位：",
+    "关键支撑/压力", "相对强弱：", "相对行业：", "策略共识",
+    "规则风险标记：", "数据缺失/降级：", "公司公告", "个股/行业新闻",
+    "宏观与突发事件快讯", "行业与事件影响", "风险", "公告", "新闻", "事件",
+    "立案", "减持", "解禁", "预亏", "ST", "退市", "重大", "突发",
+    "市场情绪综合分", "涨跌停：", "成交额：", "A股指数", "科技主要板块",
+    "板块排行", "全球主要指数", "港股指数", "主要物资",
+)
+
+
+def _compact_context_text(text: str, max_chars: int = 4200) -> str:
+    """控制上下文长度：优先保留持仓/价格/量能/资金/技术/相对强弱/风险事件，其次低优先级细节。"""
+    if not text or len(text) <= max_chars:
+        return text
+    high, other = [], []
+    for line in text.split("\n"):
+        if any(k in line for k in _HIGH_PRIORITY_MARKERS):
+            high.append(line)
+        else:
+            other.append(line)
+    out = "\n".join(high)
+    if len(out) > max_chars:
+        return out[:max_chars]
+    for line in other:
+        if len(out) + len(line) + 1 > max_chars:
+            break
+        out += "\n" + line
+    return out
+
+
 def _build_ai_prompt(market_text: str, stock_texts: list[str]) -> str:
     return (
         "请基于以下 A 股行情数据，对所给自选股逐一做客观分析并给出操作建议。\n"
@@ -5029,6 +5293,42 @@ def _ai_use_news() -> bool:
         return bool(load_ai_config().get("ai_use_news", False))
     except Exception:
         return False
+
+
+def _ai_two_stage_enabled() -> bool:
+    """是否启用第二阶段复核/风控审校（默认开启；可关闭以降低耗时与成本）。"""
+    try:
+        return bool(load_ai_config().get("ai_two_stage", True))
+    except Exception:
+        return True
+
+
+def _ai_exec_config() -> dict:
+    """AI建议执行端风控/仓位参数（来自 ai_config.json，带默认值）。"""
+    cfg = load_ai_config()
+
+    def _b(key, default):
+        try:
+            return bool(cfg.get(key, default))
+        except Exception:
+            return default
+
+    def _f(key, default, lo, hi):
+        try:
+            v = float(cfg.get(key, default))
+        except Exception:
+            v = default
+        return min(max(v, lo), hi)
+
+    return {
+        "two_stage": _b("ai_two_stage", True),
+        "dynamic_sizing": _b("ai_dynamic_sizing", True),
+        "regime_filter": _b("ai_regime_filter", True),
+        "max_position_pct": _f("ai_max_position_pct", 25.0, 5.0, 100.0) / 100.0,
+        "max_daily_trades": int(_f("ai_max_daily_trades", 10, 1, 100)),
+        "flip_cooldown_min": int(_f("ai_flip_cooldown_min", 60, 0, 240)),
+        "base_position_pct": _f("ai_base_position_pct", 10.0, 2.0, 50.0) / 100.0,
+    }
 
 
 def _read_ai_signals() -> dict:
@@ -5253,16 +5553,17 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 news_context.prefetch_stock_extras(codes)
             except Exception:
                 pass
-            snap = snapshot or _call_with_timeout(collect_index_snapshot, 35, {}, ctx)
-            spot = _call_with_timeout(get_a_spot, 15, pd.DataFrame(), ctx)
-            flow = _call_with_timeout(get_fund_flow, 15, pd.DataFrame(), ctx)
+            snap = snapshot or _call_with_timeout(collect_index_snapshot, 35, {}, ctx, source="market_snapshot")
+            spot = _call_with_timeout(get_a_spot, 15, pd.DataFrame(), ctx, source="spot")
+            flow = _call_with_timeout(get_fund_flow, 15, pd.DataFrame(), ctx, source="fund_flow")
             cap_map, main_map, val_map = _call_with_timeout(
-                get_tencent_metrics, 15, ({}, {}, {}), ctx
+                get_tencent_metrics, 15, ({}, {}, {}), ctx, source="tencent_metrics"
             )
             prev5_map, prev_day_map = {}, {}
             for c in codes:
                 vols = _call_with_timeout(
-                    lambda c=c: _recent_prior_volumes(c, 5), 12, [], ctx
+                    lambda c=c: _recent_prior_volumes(c, 5), 12, [], ctx,
+                    source="daily_kline",
                 )
                 prev5_map[c] = sum(vols) / len(vols) if vols else None
                 prev_day_map[c] = vols[0] if vols else None
@@ -5287,6 +5588,7 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                     30,
                     f"### {c} {nm}\n（行情上下文获取超时）",
                     ctx,
+                    source="stock_context",
                 )
                 stock_texts.append(txt)
             references = []
@@ -5302,7 +5604,7 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                     return m_news, items, refs
 
                 m_news, s_news, refs = _call_with_timeout(
-                    _build_news, 45, ("", [], []), ctx
+                    _build_news, 45, ("", [], []), ctx, source="news_bundle"
                 )
                 if m_news:
                     market_text = market_text + "\n\n" + m_news
@@ -5312,6 +5614,11 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                         for extra, txt in zip(s_news, stock_texts)
                     ]
                 references = refs or []
+            dq = news_context.build_data_quality_text()
+            if dq:
+                market_text = market_text + "\n\n" + dq
+            market_text = _compact_context_text(market_text, 6000)
+            stock_texts = [_compact_context_text(t, 4200) for t in stock_texts]
             prompt = _build_ai_advice_prompt(market_text, stock_texts, codes)
             text = _call_deepseek(
                 api_key, prompt, json_mode=True,
@@ -5322,8 +5629,10 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 k: v for k, v in (advice or {}).items()
                 if isinstance(v, dict) and v.get("action") in ("买", "卖")
             }
-            if actionable:
+            two_stage_used = False
+            if actionable and _ai_two_stage_enabled():
                 try:
+                    two_stage_used = True
                     act_codes = list(actionable.keys())
                     review_prompt = _build_ai_advice_review_prompt(
                         market_text, stock_texts, act_codes, actionable
@@ -5405,6 +5714,9 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                         "sentiment_score": sent_score,
                         "regime": regime_label,
                         "consensus": consensus_map.get(str(code_key)),
+                        "prompt_version": AI_PROMPT_VERSION,
+                        "model": AI_MODEL_NAME,
+                        "two_stage": bool(two_stage_used),
                     })
                 _append_advice_history(hist_records)
             except Exception:
@@ -5415,6 +5727,10 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 "date": date_str,
                 "advice": advice,
                 "references": references,
+                "prompt_version": AI_PROMPT_VERSION,
+                "review_prompt_version": AI_REVIEW_PROMPT_VERSION,
+                "model": AI_MODEL_NAME,
+                "two_stage": bool(two_stage_used),
                 "error": "" if advice else "解析失败或无有效建议",
             })
         except Exception as exc:
@@ -5563,6 +5879,7 @@ def _compute_advice_hit_stats():
     by_action = {k: _new_stat_agg() for k in ("买", "卖")}
     by_conf = {b: _new_stat_agg() for b in _CONF_BUCKETS}
     by_regime = {}
+    by_version = {}
     by_consensus = {k: _new_stat_agg() for k in ("一致", "不一致")}
 
     def _accum(agg, h, ret, hit, excess, mae, mfe):
@@ -5625,6 +5942,16 @@ def _compute_advice_hit_stats():
             cons_key = None
             if consensus in ("买", "卖"):
                 cons_key = "一致" if consensus == action else "不一致"
+            ver = str(r.get("prompt_version") or "旧版").strip() or "旧版"
+            model_v = str(r.get("model") or "").strip()
+            ts_v = r.get("two_stage")
+            ts_txt = "两阶段" if ts_v is True else ("单阶段" if ts_v is False else "")
+            ver_parts = [ver]
+            if model_v:
+                ver_parts.append(model_v)
+            if ts_txt:
+                ver_parts.append(ts_txt)
+            ver_key = "/".join(ver_parts)
             b_base = _bench_close(rec_date)
             for h in _HIT_HORIZONS:
                 tgt = idx + h
@@ -5671,6 +5998,10 @@ def _compute_advice_hit_stats():
                     _accum(by_regime[regime_key], h, ret, hit, excess, mae, mfe)
                 if cons_key:
                     _accum(by_consensus[cons_key], h, ret, hit, excess, mae, mfe)
+                if ver_key:
+                    if ver_key not in by_version:
+                        by_version[ver_key] = _new_stat_agg()
+                    _accum(by_version[ver_key], h, ret, hit, excess, mae, mfe)
 
     overall_out = _finalize_stat_agg(overall)
     if not overall_out:
@@ -5681,6 +6012,7 @@ def _compute_advice_hit_stats():
         "by_action": {k: _finalize_stat_agg(v) for k, v in by_action.items()},
         "by_confidence": {k: _finalize_stat_agg(v) for k, v in by_conf.items()},
         "by_regime": {k: _finalize_stat_agg(v) for k, v in by_regime.items()},
+        "by_version": {k: _finalize_stat_agg(v) for k, v in by_version.items()},
         "by_consensus": {k: _finalize_stat_agg(v) for k, v in by_consensus.items()},
     }
 
@@ -6065,6 +6397,15 @@ def _render_latest_ai_advice(name_map: dict) -> None:
     with st.container(border=True):
         st.subheader("最近一次 AI建议")
         cap = f"生成时间：{signals.get('generated_at') or '--'}"
+        meta = []
+        if signals.get("prompt_version"):
+            meta.append(f"Prompt {signals.get('prompt_version')}")
+        if signals.get("model"):
+            meta.append(f"模型 {signals.get('model')}")
+        if signals.get("two_stage") is not None:
+            meta.append("两阶段风控审校" if signals.get("two_stage") else "单阶段")
+        if meta:
+            cap += " · " + " · ".join(meta)
         if signals.get("error"):
             cap += f" · 提示：{signals.get('error')}"
         st.caption(cap)
@@ -6142,6 +6483,7 @@ def page_ai() -> None:
     with st.container(border=True):
         st.subheader("AI建议策略设置")
         saved_interval, saved_conf = _ai_settings()
+        cur_exec_cfg = _ai_exec_config()
         c1, c2 = st.columns(2)
         interval_val = c1.number_input(
             "请求间隔（分钟）", min_value=5, max_value=240,
@@ -6161,24 +6503,71 @@ def page_ai() -> None:
                 "不勾选则保持原有逻辑（仅行情/技术/资金）。"
             ),
         )
+        with st.expander("执行端风控与仓位参数（高级）", expanded=False):
+            a1, a2 = st.columns(2)
+            regime_on_val = a1.checkbox(
+                "情绪极端过滤（极端低迷/过热暂停买入）",
+                value=bool(cur_exec_cfg["regime_filter"]),
+                key="ai_regime_filter_input",
+            )
+            dynamic_on_val = a1.checkbox(
+                "动态仓位（按置信度×波动率）",
+                value=bool(cur_exec_cfg["dynamic_sizing"]),
+                key="ai_dynamic_sizing_input",
+            )
+            two_stage_on_val = a1.checkbox(
+                "启用第二阶段风控审校（增加一次调用耗时/成本）",
+                value=bool(cur_exec_cfg["two_stage"]),
+                key="ai_two_stage_input",
+            )
+            base_pos_val = a2.number_input(
+                "单笔基础仓位（%）", min_value=2.0, max_value=50.0,
+                value=float(round(cur_exec_cfg["base_position_pct"] * 100)),
+                step=1.0, key="ai_base_pos_input",
+            )
+            max_pos_val = a2.number_input(
+                "单股最大仓位（%）", min_value=5.0, max_value=100.0,
+                value=float(round(cur_exec_cfg["max_position_pct"] * 100)),
+                step=5.0, key="ai_max_pos_input",
+            )
+            max_daily_val = a2.number_input(
+                "每日最大交易次数", min_value=1, max_value=100,
+                value=int(cur_exec_cfg["max_daily_trades"]),
+                step=1, key="ai_max_daily_input",
+            )
+            flip_cool_val = a2.number_input(
+                "反向信号冷却（分钟）", min_value=0, max_value=240,
+                value=int(cur_exec_cfg["flip_cooldown_min"]),
+                step=5, key="ai_flip_cool_input",
+            )
         if st.button("保存 AI建议策略设置", key="save_ai_strategy_cfg"):
             try:
                 save_ai_config({
                     "ai_interval_min": int(interval_val),
                     "ai_confidence": float(conf_val),
                     "ai_use_news": bool(use_news_val),
+                    "ai_two_stage": bool(two_stage_on_val),
+                    "ai_regime_filter": bool(regime_on_val),
+                    "ai_dynamic_sizing": bool(dynamic_on_val),
+                    "ai_base_position_pct": float(base_pos_val),
+                    "ai_max_position_pct": float(max_pos_val),
+                    "ai_max_daily_trades": int(max_daily_val),
+                    "ai_flip_cooldown_min": int(flip_cool_val),
                 })
                 st.success(
                     f"已保存：每 {int(interval_val)} 分钟请求一次，"
                     f"置信度阈值 {float(conf_val):.2f}，"
-                    f"资讯结合：{'开启' if use_news_val else '关闭'}"
+                    f"资讯结合：{'开启' if use_news_val else '关闭'}，"
+                    f"两阶段审校：{'开启' if two_stage_on_val else '关闭'}，"
+                    f"动态仓位：{'开启' if dynamic_on_val else '关闭'}"
                 )
             except Exception as exc:
                 st.error(f"保存失败：{exc}")
         st.caption(
             "「AI建议」策略仅在交易时段、开启模拟交易且勾选该策略时，按上述间隔（默认60分钟）"
             "请求 DeepSeek；勾选资讯时若出现新的重大公告/关键快讯会立即触发一次（10分钟冷却）；"
-            "置信度低于阈值的买/卖建议不触发交易；回放账本跳过该策略。"
+            "置信度低于阈值的买/卖建议不触发交易；执行端含情绪极端过滤、反向信号冷却、"
+            "每日最大交易次数、单股最大仓位与按置信度/波动率动态仓位；回放账本跳过该策略。"
         )
 
     try:
@@ -6214,13 +6603,17 @@ def page_ai() -> None:
                 else:
                     col.metric(f"T+{h} 命中率", "--", "暂无样本")
             with st.expander(
-                "分维度命中率（置信度分桶 / 买卖方向 / 行情状态 / 技术共识）",
+                "分维度命中率（置信度分桶 / 买卖方向 / 行情状态 / 技术共识 / 版本A/B）",
                 expanded=False,
             ):
                 _render_hit_stat_table("按置信度分桶", advice_stats.get("by_confidence"))
                 _render_hit_stat_table("按买卖方向", advice_stats.get("by_action"))
                 _render_hit_stat_table(
                     "按行情状态（情绪分档，仅新记录）", advice_stats.get("by_regime")
+                )
+                _render_hit_stat_table(
+                    "按Prompt/模型/复核版本（A/B对比）",
+                    advice_stats.get("by_version"),
                 )
                 _render_hit_stat_table(
                     "按12技术策略共识一致度（仅新记录）",

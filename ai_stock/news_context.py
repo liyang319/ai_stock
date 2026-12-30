@@ -31,6 +31,9 @@ EXTRAS_CACHE_FILE = Path(
 FORECAST_CACHE_FILE = Path(
     os.environ.get("AI_FORECAST_CACHE", _BASE / "forecast_cache.json")
 )
+SOURCE_STATS_FILE = Path(
+    os.environ.get("AI_SOURCE_STATS_FILE", _BASE / "data_source_stats.json")
+)
 
 GLOBAL_EVENT_KEYWORDS = (
     "战争", "冲突", "袭击", "导弹", "军事", "停火", "谈判", "制裁", "封锁",
@@ -131,20 +134,95 @@ def _clean(text, limit: int) -> str:
     return s[:limit]
 
 
-def _call_with_timeout(fn, timeout: float, default=None):
-    """在守护子线程执行 fn，超时/异常返回 default，避免网络调用无限阻塞。"""
-    result = {"done": False, "value": default}
+_SOURCE_STATS_LOCK = threading.Lock()
+
+
+def _load_source_stats_file() -> dict:
+    try:
+        data = json.loads(SOURCE_STATS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def record_source_stat(source: str, status: str, error_text: str = "") -> None:
+    """记录数据源调用结果：status=ok/fail/timeout（累计成功/失败/超时次数）。"""
+    if not source:
+        return
+    try:
+        with _SOURCE_STATS_LOCK:
+            data = _load_source_stats_file()
+            ent = data.setdefault(source, {"ok": 0, "fail": 0, "timeout": 0})
+            ent[status] = int(ent.get(status, 0)) + 1
+            ent["last_ts"] = time.time()
+            if status != "ok":
+                ent["last_error"] = str(error_text)[:120]
+            try:
+                tmp = SOURCE_STATS_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, SOURCE_STATS_FILE)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def get_source_stats() -> dict:
+    with _SOURCE_STATS_LOCK:
+        return _load_source_stats_file()
+
+
+def build_data_quality_text(max_sources: int = 8) -> str:
+    """汇总各数据源累计失败/超时率，供提示词标注数据降级。"""
+    stats = get_source_stats()
+    items = []
+    for src, s in stats.items():
+        ok = int(s.get("ok", 0))
+        fail = int(s.get("fail", 0))
+        to = int(s.get("timeout", 0))
+        total = ok + fail + to
+        if total < 2:
+            continue
+        bad = fail + to
+        if bad <= 0:
+            continue
+        items.append((bad / total * 100, src, fail, to, total))
+    if not items:
+        return ""
+    items.sort(reverse=True)
+    parts = [
+        f"{src} 失败率 {rate:.0f}%({fail}失败/{to}超时/{total}次)"
+        for rate, src, fail, to, total in items[:max_sources]
+    ]
+    return "【数据源可靠性（累计）】\n" + "；".join(parts)
+
+
+def _call_with_timeout(fn, timeout: float, default=None, source: str | None = None):
+    """在守护子线程执行 fn，超时/异常返回 default；可选 source 记录失败/超时率。"""
+    result = {"done": False, "value": default, "error": False, "err": ""}
 
     def target():
         try:
             result["value"] = fn()
-        except Exception:
+        except Exception as exc:
             result["value"] = default
+            result["error"] = True
+            result["err"] = str(exc)[:120]
         result["done"] = True
 
     t = threading.Thread(target=target, daemon=True)
     t.start()
     t.join(timeout)
+    if source:
+        try:
+            if not result["done"]:
+                record_source_stat(source, "timeout")
+            elif result["error"]:
+                record_source_stat(source, "fail", result.get("err", ""))
+            else:
+                record_source_stat(source, "ok")
+        except Exception:
+            pass
     return result["value"] if result["done"] else default
 
 
@@ -163,7 +241,7 @@ def _parse_ts(value) -> dt.datetime | None:
 @st.cache_data(ttl=600, show_spinner=False)
 def get_stock_news(code: str, limit: int = 8, hours: int = 48) -> list:
     """个股/行业新闻（东财）。返回 [{title, summary, time, source}]，按时间过滤/截断。"""
-    df = _call_with_timeout(lambda: ak.stock_news_em(symbol=str(code)), 15, None)
+    df = _call_with_timeout(lambda: ak.stock_news_em(symbol=str(code)), 15, None, source="stock_news_em")
     if df is None or df.empty:
         return []
     now = dt.datetime.now()
@@ -192,7 +270,7 @@ def get_stock_news(code: str, limit: int = 8, hours: int = 48) -> list:
 
 def _fetch_cls_flashes() -> list:
     """财联社电报；字段 标题/内容/发布日期/发布时间。"""
-    df = _call_with_timeout(lambda: ak.stock_info_global_cls(symbol="全部"), 15, None)
+    df = _call_with_timeout(lambda: ak.stock_info_global_cls(symbol="全部"), 15, None, source="global_flash_cls")
     if df is None or df.empty:
         return []
     out = []
@@ -213,7 +291,7 @@ def _fetch_cls_flashes() -> list:
 
 def _fetch_sina_flashes() -> list:
     """新浪全球快讯（兜底）；字段 时间/内容。"""
-    df = _call_with_timeout(lambda: ak.stock_info_global_sina(), 15, None)
+    df = _call_with_timeout(lambda: ak.stock_info_global_sina(), 15, None, source="global_flash_sina")
     if df is None or df.empty:
         return []
     out = []
@@ -339,6 +417,7 @@ def ensure_notice_cache_async(date_str: str | None = None) -> bool:
                 ),
                 150,
                 None,
+                source="notice_report",
             )
             if df is None:
                 _NOTICE_FAIL_TS[date_str] = time.time()
@@ -466,7 +545,8 @@ def ensure_industry_map_async() -> None:
             lb_to_name = {}
             try:
                 spot = _call_with_timeout(
-                    lambda: ak.stock_sector_spot(indicator="新浪行业"), 25, None
+                    lambda: ak.stock_sector_spot(indicator="新浪行业"), 25, None,
+                    source="industry_sectors",
                 )
                 if spot is not None and not spot.empty and "label" in spot.columns:
                     labels = [str(x) for x in spot["label"].tolist()]
@@ -479,7 +559,8 @@ def ensure_industry_map_async() -> None:
             for lb in labels:
                 try:
                     d = _call_with_timeout(
-                        lambda lb=lb: ak.stock_sector_detail(sector=lb), 10, None
+                        lambda lb=lb: ak.stock_sector_detail(sector=lb), 10, None,
+                        source="industry_detail",
                     )
                     if d is None or d.empty:
                         continue
@@ -650,6 +731,7 @@ def get_financial_summary(code: str) -> dict:
                 ),
                 15,
                 None,
+                source="financial_abstract",
             )
         except Exception:
             df = None
@@ -728,6 +810,7 @@ def _fetch_jg_rows(start: str, end: str) -> list:
         lambda: ak.stock_lhb_jgmmtj_em(start_date=start, end_date=end),
         30,
         None,
+        source="lhb_jg",
     )
     if df is None or df.empty:
         return []
@@ -780,6 +863,7 @@ def ensure_lhb_cache_async() -> None:
                     lambda: ak.stock_lhb_detail_em(start_date=start, end_date=end),
                     30,
                     None,
+                    source="lhb_detail",
                 )
                 if df is None:
                     _LHB_FAIL_TS["ts"] = time.time()
@@ -910,7 +994,8 @@ def ensure_concept_map_async() -> None:
             lb_to_name = {}
             try:
                 spot = _call_with_timeout(
-                    lambda: ak.stock_sector_spot(indicator="概念"), 25, None
+                    lambda: ak.stock_sector_spot(indicator="概念"), 25, None,
+                    source="concept_sectors",
                 )
                 if spot is not None and not spot.empty and "label" in spot.columns:
                     labels = [str(x) for x in spot["label"].tolist()]
@@ -923,7 +1008,8 @@ def ensure_concept_map_async() -> None:
             for lb in labels:
                 try:
                     d = _call_with_timeout(
-                        lambda lb=lb: ak.stock_sector_detail(sector=lb), 10, None
+                        lambda lb=lb: ak.stock_sector_detail(sector=lb), 10, None,
+                        source="concept_detail",
                     )
                     if d is None or d.empty:
                         continue
@@ -1021,10 +1107,12 @@ def _load_margin_cache() -> dict:
 def _fetch_margin_snapshot(date_str: str) -> dict:
     """抓取某日两市融资融券明细，返回 {code: {fin, buy, rq}}。"""
     sse = _call_with_timeout(
-        lambda: ak.stock_margin_detail_sse(date=date_str), 15, None
+        lambda: ak.stock_margin_detail_sse(date=date_str), 15, None,
+        source="margin_sse",
     )
     szse = _call_with_timeout(
-        lambda: ak.stock_margin_detail_szse(date=date_str), 15, None
+        lambda: ak.stock_margin_detail_szse(date=date_str), 15, None,
+        source="margin_szse",
     )
 
     def _num(v):
@@ -1221,7 +1309,8 @@ def _get_forecast_map() -> dict:
         rows_map = {}
         for qend in _quarter_end_candidates(3):
             df = _call_with_timeout(
-                lambda qend=qend: ak.stock_yjyg_em(date=qend), 20, None
+                lambda qend=qend: ak.stock_yjyg_em(date=qend), 20, None,
+                source="earnings_forecast",
             )
             if df is None or df.empty:
                 continue
@@ -1272,7 +1361,8 @@ def _fetch_stock_extras(code: str) -> dict:
     # 股东户数
     try:
         df = _call_with_timeout(
-            lambda: ak.stock_zh_a_gdhs_detail_em(symbol=code), 20, None
+            lambda: ak.stock_zh_a_gdhs_detail_em(symbol=code), 20, None,
+            source="holder_count",
         )
         if df is not None and not df.empty and "股东户数统计截止日" in df.columns:
             d2 = df.sort_values("股东户数统计截止日")
@@ -1288,7 +1378,8 @@ def _fetch_stock_extras(code: str) -> dict:
     # 限售解禁
     try:
         df = _call_with_timeout(
-            lambda: ak.stock_restricted_release_queue_em(symbol=code), 15, None
+            lambda: ak.stock_restricted_release_queue_em(symbol=code), 15, None,
+            source="restricted_unlock",
         )
         if df is not None and not df.empty and "解禁时间" in df.columns:
             today = dt.date.today()

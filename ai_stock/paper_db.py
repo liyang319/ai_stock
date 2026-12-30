@@ -339,6 +339,18 @@ def get_orders(mode: str, strategy: str, limit: int = 200) -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def get_last_order(mode: str, strategy: str, code: str):
+    """取某策略某股票最近一笔成交订单（用于反向信号冷却判断）。"""
+    with closing(_open()) as conn:
+        row = conn.execute(
+            "SELECT code, stock, action, price, quantity, signal_time, trade_date, "
+            "created_at FROM orders WHERE mode=? AND strategy=? AND code=? "
+            "ORDER BY trade_date DESC, signal_time DESC, id DESC LIMIT 1",
+            (mode, strategy, str(code)),
+        ).fetchone()
+    return dict(row) if row else None
+
+
 def count_orders(mode: str, strategy: str, trade_date: str | None = None) -> int:
     """某策略账户的成交笔数；指定 trade_date 时只统计该交易日。"""
     with closing(_open()) as conn:
@@ -510,7 +522,19 @@ def execute_signals(mode: str, entries: list[dict],
             ).fetchone()
 
             if action == "买":
-                qty = int(settings["buy_qty"])
+                if entry.get("use_entry_qty"):
+                    try:
+                        qty = max(int(float(entry.get("quantity") or 0)) // 100 * 100, 0)
+                    except Exception:
+                        qty = 0
+                    if qty < 100:
+                        results.append({
+                            "skip": "目标仓位不足100股",
+                            "strategy": strategy, "code": code,
+                        })
+                        continue
+                else:
+                    qty = int(settings["buy_qty"])
                 commission = stamp = transfer = 0.0
                 amount = 0.0
                 while qty >= 100:
