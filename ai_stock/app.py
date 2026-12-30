@@ -6524,7 +6524,7 @@ def _render_latest_ai_advice(name_map: dict) -> None:
         if signals.get("error"):
             cap += f" · 提示：{signals.get('error')}"
         st.caption(cap)
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
         refs = signals.get("references") or []
         if refs:
             st.caption(f"参考资讯 {len(refs)} 条")
@@ -6554,7 +6554,7 @@ def _render_hit_stat_table(title: str, by_group: dict) -> None:
     if not rows:
         return
     st.caption(title)
-    st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
+    st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 
 
 def page_ai() -> None:
