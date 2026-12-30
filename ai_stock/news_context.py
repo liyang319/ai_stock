@@ -25,6 +25,12 @@ INDUSTRY_CACHE_FILE = Path(os.environ.get("AI_INDUSTRY_CACHE", _BASE / "industry
 LHB_CACHE_FILE = Path(os.environ.get("AI_LHB_CACHE", _BASE / "lhb_cache.json"))
 CONCEPT_CACHE_FILE = Path(os.environ.get("AI_CONCEPT_CACHE", _BASE / "concept_map.json"))
 MARGIN_CACHE_FILE = Path(os.environ.get("AI_MARGIN_CACHE", _BASE / "margin_cache.json"))
+EXTRAS_CACHE_FILE = Path(
+    os.environ.get("AI_EXTRAS_CACHE", _BASE / "stock_extras_cache.json")
+)
+FORECAST_CACHE_FILE = Path(
+    os.environ.get("AI_FORECAST_CACHE", _BASE / "forecast_cache.json")
+)
 
 GLOBAL_EVENT_KEYWORDS = (
     "战争", "冲突", "袭击", "导弹", "军事", "停火", "谈判", "制裁", "封锁",
@@ -697,20 +703,64 @@ _LHB_FETCHING = {"flag": False}
 _LHB_FAIL_TS = {"ts": 0.0}
 
 
-def _load_lhb_rows() -> list:
+def _load_lhb_cache_all() -> dict:
     try:
         data = json.loads(LHB_CACHE_FILE.read_text(encoding="utf-8"))
-        if str(data.get("date")) == _today_str():
-            rows = data.get("rows") or []
-            return rows if isinstance(rows, list) else []
+        if str(data.get("date")) == _today_str() and isinstance(data, dict):
+            return data
     except Exception:
         pass
-    return []
+    return {}
+
+
+def _load_lhb_rows() -> list:
+    rows = _load_lhb_cache_all().get("rows") or []
+    return rows if isinstance(rows, list) else []
+
+
+def _load_lhb_jg_rows() -> list:
+    rows = _load_lhb_cache_all().get("jg_rows") or []
+    return rows if isinstance(rows, list) else []
+
+
+def _fetch_jg_rows(start: str, end: str) -> list:
+    df = _call_with_timeout(
+        lambda: ak.stock_lhb_jgmmtj_em(start_date=start, end_date=end),
+        30,
+        None,
+    )
+    if df is None or df.empty:
+        return []
+    out = []
+    for _, r in df.iterrows():
+        code = str(r.get("代码") or "").strip().zfill(6)
+        if not code or code == "000000":
+            continue
+
+        def _n(k):
+            try:
+                v = r.get(k)
+                return float(v) if v is not None and pd.notna(v) else 0.0
+            except Exception:
+                return 0.0
+
+        out.append({
+            "code": code,
+            "date": str(r.get("上榜日期") or ""),
+            "buy_count": int(_n("买方机构数")),
+            "sell_count": int(_n("卖方机构数")),
+            "inst_buy": _n("机构买入总额"),
+            "inst_sell": _n("机构卖出总额"),
+            "inst_net": _n("机构买入净额"),
+            "reason": _clean(r.get("上榜原因"), 60),
+        })
+    return out
 
 
 def ensure_lhb_cache_async() -> None:
-    """若当日龙虎榜缓存缺失，后台抓取近15日龙虎榜明细并落盘。"""
-    if _load_lhb_rows():
+    """若当日龙虎榜缓存缺失或不完整，后台抓取近15日明细+机构席位统计。"""
+    data = _load_lhb_cache_all()
+    if data.get("rows") and ("jg_rows" in data):
         return
     if time.time() - float(_LHB_FAIL_TS.get("ts", 0) or 0) < 600:
         return
@@ -724,37 +774,44 @@ def ensure_lhb_cache_async() -> None:
             today = dt.date.today()
             start = (today - dt.timedelta(days=15)).strftime("%Y%m%d")
             end = today.strftime("%Y%m%d")
-            df = _call_with_timeout(
-                lambda: ak.stock_lhb_detail_em(start_date=start, end_date=end),
-                30,
-                None,
-            )
-            if df is None:
-                _LHB_FAIL_TS["ts"] = time.time()
-                return
-            rows = []
-            if not df.empty:
-                for _, r in df.iterrows():
-                    code = str(r.get("代码") or "").strip().zfill(6)
-                    if not code or code == "000000":
-                        continue
-                    net = r.get("龙虎榜净买额")
-                    try:
-                        net = float(net) if pd.notna(net) else None
-                    except Exception:
-                        net = None
-                    rows.append({
-                        "code": code,
-                        "date": str(r.get("上榜日") or ""),
-                        "reason": _clean(r.get("上榜原因"), 60),
-                        "net": net,
-                        "interpret": _clean(r.get("解读"), 30),
-                    })
+            rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+            if not rows:
+                df = _call_with_timeout(
+                    lambda: ak.stock_lhb_detail_em(start_date=start, end_date=end),
+                    30,
+                    None,
+                )
+                if df is None:
+                    _LHB_FAIL_TS["ts"] = time.time()
+                    return
+                if not df.empty:
+                    for _, r in df.iterrows():
+                        code = str(r.get("代码") or "").strip().zfill(6)
+                        if not code or code == "000000":
+                            continue
+                        net = r.get("龙虎榜净买额")
+                        try:
+                            net = float(net) if pd.notna(net) else None
+                        except Exception:
+                            net = None
+                        rows.append({
+                            "code": code,
+                            "date": str(r.get("上榜日") or ""),
+                            "reason": _clean(r.get("上榜原因"), 60),
+                            "net": net,
+                            "interpret": _clean(r.get("解读"), 30),
+                        })
+            jg_rows = _fetch_jg_rows(start, end)
             try:
                 tmp = LHB_CACHE_FILE.with_suffix(".tmp")
                 tmp.write_text(
                     json.dumps(
-                        {"date": _today_str(), "fetched_ts": time.time(), "rows": rows},
+                        {
+                            "date": _today_str(),
+                            "fetched_ts": time.time(),
+                            "rows": rows,
+                            "jg_rows": jg_rows,
+                        },
                         ensure_ascii=False,
                     ),
                     encoding="utf-8",
@@ -776,26 +833,50 @@ def get_lhb_recent(code: str, limit: int = 3) -> list:
     return rows[:limit]
 
 
+def _date_norm(v) -> str:
+    return str(v or "").strip()[:10].replace("/", "-")
+
+
 def build_lhb_text(code: str, name: str = "") -> str:
     try:
         ensure_lhb_cache_async()
     except Exception:
         pass
+    code = str(code).strip().zfill(6)
     rows = get_lhb_recent(code)
     head = f"【龙虎榜（{name or code}，近15日）】"
     if not rows:
         if not LHB_CACHE_FILE.exists():
             return head + "\n龙虎榜缓存准备中，暂无数据。"
         return head + "\n近期无龙虎榜上榜记录。"
+    jg_map = {}
+    try:
+        for j in _load_lhb_jg_rows():
+            if str(j.get("code", "")).zfill(6) == code:
+                jg_map[_date_norm(j.get("date"))] = j
+    except Exception:
+        jg_map = {}
     lines = [head]
     for i, r in enumerate(rows, start=1):
         net = r.get("net")
         net_txt = f"{float(net) / 1e8:+.2f}亿" if net is not None else "--"
+        seat_txt = ""
+        j = jg_map.get(_date_norm(r.get("date")))
+        if j is not None:
+            bc, sc = j.get("buy_count", 0), j.get("sell_count", 0)
+            ins_net = j.get("inst_net")
+            if bc or sc:
+                seat_txt = (
+                    f"；机构席位 买{bc}/卖{sc}，机构净买 "
+                    f"{float(ins_net) / 1e8:+.2f}亿"
+                )
+            else:
+                seat_txt = "；无机构专用席位（偏游资）"
         lines.append(
             f"{i}. [{r.get('date', '')}] {r.get('reason', '')}；"
-            f"净买额 {net_txt}；{r.get('interpret', '')}"
+            f"净买额 {net_txt}；{r.get('interpret', '')}{seat_txt}"
         )
-    return "\n".join(lines)[:1200]
+    return "\n".join(lines)[:1500]
 
 
 _CONCEPT_LOCK = threading.Lock()
@@ -882,6 +963,32 @@ def get_stock_concepts(code: str, limit: int = 8) -> list:
     if isinstance(lst, list):
         return [str(x) for x in lst[:limit]]
     return []
+
+
+def get_industry_peers(industry: str) -> list:
+    """同行业股票代码列表（新浪行业映射缓存）。"""
+    target = str(industry or "")
+    if not target:
+        return []
+    mapping = _load_industry_cache()
+    return [
+        str(c).strip().zfill(6)
+        for c, ind in mapping.items()
+        if str(ind) == target
+    ]
+
+
+def get_concept_peers(concept: str) -> list:
+    """同概念股票代码列表（新浪概念映射缓存）。"""
+    target = str(concept or "")
+    if not target:
+        return []
+    mapping = _load_concept_cache()
+    out = []
+    for c, lst in mapping.items():
+        if isinstance(lst, list) and target in lst:
+            out.append(str(c).strip().zfill(6))
+    return out
 
 
 # ---------------------------------------------------------------- 阶段P2：融资融券
@@ -1056,3 +1163,280 @@ def build_margin_text(code: str, name: str = "") -> str:
     if rq is not None:
         txt += f"，融券余额 {_yi(rq)}"
     return head + "\n- " + txt
+
+
+# ---------------------------------------------------------------- 阶段P3：业绩预告 / 股东户数 / 解禁
+
+_EXTRAS_FILE_LOCK = threading.Lock()
+_EXTRAS_LOCK = threading.Lock()
+_EXTRAS_INFLIGHT: set = set()
+_EXTRAS_FAIL_TS: dict = {}
+_EXTRAS_SEM = threading.Semaphore(2)
+_FORECAST_LOCK = threading.Lock()
+
+
+def _num_or_none(v):
+    try:
+        f = float(v)
+        return f if f == f else None
+    except Exception:
+        return None
+
+
+def _quarter_end_candidates(n: int = 3) -> list:
+    today = dt.date.today()
+    y = today.year
+    qq = (today.month - 1) // 3
+    out = []
+    for _ in range(n):
+        qm = qq * 3 + 3
+        day = 31 if qm in (3, 12) else 30
+        out.append(f"{y}{qm:02d}{day}")
+        qq -= 1
+        if qq < 0:
+            qq = 3
+            y -= 1
+    return out
+
+
+def _load_forecast_cache() -> dict:
+    try:
+        data = json.loads(FORECAST_CACHE_FILE.read_text(encoding="utf-8"))
+        if str(data.get("date")) == _today_str():
+            m = data.get("map") or {}
+            return m if isinstance(m, dict) else {}
+    except Exception:
+        pass
+    return {}
+
+
+def _get_forecast_map() -> dict:
+    m = _load_forecast_cache()
+    if m:
+        return m
+    with _FORECAST_LOCK:
+        m = _load_forecast_cache()
+        if m:
+            return m
+        rows_map = {}
+        for qend in _quarter_end_candidates(3):
+            df = _call_with_timeout(
+                lambda qend=qend: ak.stock_yjyg_em(date=qend), 20, None
+            )
+            if df is None or df.empty:
+                continue
+            for _, r in df.iterrows():
+                code = str(r.get("股票代码") or "").strip().zfill(6)
+                if not code or code == "000000":
+                    continue
+                pct_v = r.get("业绩变动幅度")
+                try:
+                    pct_txt = f"{float(pct_v):+.2f}%" if pd.notna(pct_v) else "--"
+                except Exception:
+                    pct_txt = "--"
+                rows_map.setdefault(code, []).append({
+                    "metric": _clean(r.get("预测指标"), 40),
+                    "change": _clean(r.get("业绩变动"), 100),
+                    "pct": pct_txt,
+                    "type": _clean(r.get("预告类型"), 20),
+                    "date": str(r.get("公告日期") or ""),
+                    "reason": _clean(r.get("业绩变动原因"), 80),
+                })
+            break
+        if rows_map:
+            try:
+                tmp = FORECAST_CACHE_FILE.with_suffix(".tmp")
+                tmp.write_text(
+                    json.dumps(
+                        {"date": _today_str(), "fetched_ts": time.time(), "map": rows_map},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                os.replace(tmp, FORECAST_CACHE_FILE)
+            except Exception:
+                pass
+        return rows_map
+
+
+def _load_extras_cache() -> dict:
+    try:
+        data = json.loads(EXTRAS_CACHE_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _fetch_stock_extras(code: str) -> dict:
+    out = {}
+    # 股东户数
+    try:
+        df = _call_with_timeout(
+            lambda: ak.stock_zh_a_gdhs_detail_em(symbol=code), 20, None
+        )
+        if df is not None and not df.empty and "股东户数统计截止日" in df.columns:
+            d2 = df.sort_values("股东户数统计截止日")
+            r = d2.iloc[-1]
+            out["holders"] = {
+                "date": _clean(r.get("股东户数统计截止日"), 20),
+                "current": _num_or_none(r.get("股东户数-本次")),
+                "change_ratio": _num_or_none(r.get("股东户数-增减比例")),
+                "avg_mv": _num_or_none(r.get("户均持股市值")),
+            }
+    except Exception:
+        pass
+    # 限售解禁
+    try:
+        df = _call_with_timeout(
+            lambda: ak.stock_restricted_release_queue_em(symbol=code), 15, None
+        )
+        if df is not None and not df.empty and "解禁时间" in df.columns:
+            today = dt.date.today()
+            rows = []
+            for _, r in df.iterrows():
+                ds = str(r.get("解禁时间") or "")[:10]
+                try:
+                    ud = dt.datetime.strptime(ds, "%Y-%m-%d").date()
+                except Exception:
+                    continue
+                delta = (ud - today).days
+                if -30 <= delta <= 180:
+                    shares = _num_or_none(r.get("实际解禁数量"))
+                    if shares is None:
+                        shares = _num_or_none(r.get("解禁数量"))
+                    ratio = _num_or_none(r.get("占流通市值比例"))
+                    rows.append({
+                        "date": ds,
+                        "days": delta,
+                        "shares": shares,
+                        "ratio": ratio,
+                        "type": _clean(r.get("限售股类型"), 30),
+                    })
+            rows.sort(key=lambda x: x["date"])
+            out["unlock"] = rows[:3]
+    except Exception:
+        pass
+    # 业绩预告
+    try:
+        fmap = _get_forecast_map()
+        out["forecast"] = (fmap.get(code) or [])[:2]
+    except Exception:
+        out["forecast"] = []
+    return out
+
+
+def ensure_stock_extras_async(code: str) -> bool:
+    """后台抓取单只股票的业绩预告/股东户数/解禁（缓存1天）。"""
+    code = str(code).strip().zfill(6)
+    cache = _load_extras_cache()
+    ent = cache.get(code)
+    if ent and time.time() - float(ent.get("fetched_ts") or 0) < 86400:
+        return False
+    if time.time() - float(_EXTRAS_FAIL_TS.get(code, 0) or 0) < 600:
+        return False
+    with _EXTRAS_LOCK:
+        if code in _EXTRAS_INFLIGHT:
+            return False
+        _EXTRAS_INFLIGHT.add(code)
+
+    def worker():
+        try:
+            with _EXTRAS_SEM:
+                extra = _fetch_stock_extras(code)
+            if not extra or (
+                not extra.get("holders")
+                and not extra.get("unlock")
+                and not extra.get("forecast")
+            ):
+                _EXTRAS_FAIL_TS[code] = time.time()
+                return
+            with _EXTRAS_FILE_LOCK:
+                all_data = _load_extras_cache()
+                ent_new = dict(all_data.get(code) or {})
+                ent_new.update(extra)
+                ent_new["fetched_ts"] = time.time()
+                all_data[code] = ent_new
+                try:
+                    tmp = EXTRAS_CACHE_FILE.with_suffix(".tmp")
+                    tmp.write_text(
+                        json.dumps(all_data, ensure_ascii=False), encoding="utf-8"
+                    )
+                    os.replace(tmp, EXTRAS_CACHE_FILE)
+                except Exception:
+                    pass
+        finally:
+            with _EXTRAS_LOCK:
+                _EXTRAS_INFLIGHT.discard(code)
+
+    threading.Thread(target=worker, daemon=True).start()
+    return True
+
+
+def prefetch_stock_extras(codes: list[str]) -> None:
+    for c in codes or []:
+        try:
+            ensure_stock_extras_async(c)
+        except Exception:
+            pass
+
+
+def build_extras_text(code: str, name: str = "") -> str:
+    code = str(code).strip().zfill(6)
+    cache = _load_extras_cache()
+    ent = cache.get(code)
+    stale = not ent or time.time() - float(ent.get("fetched_ts") or 0) > 86400
+    if stale:
+        try:
+            ensure_stock_extras_async(code)
+        except Exception:
+            pass
+    head = f"【业绩预告/股东户数/解禁（{name or code}）】"
+    if not ent:
+        return head + "\n缓存准备中，暂无数据。"
+    lines = [head]
+    forecast = ent.get("forecast") or []
+    if forecast:
+        f = forecast[0]
+        parts = []
+        if f.get("type"):
+            parts.append(f"预告类型 {f['type']}")
+        if f.get("pct"):
+            parts.append(f"变动幅度 {f['pct']}")
+        if f.get("metric"):
+            parts.append(f"指标 {f['metric']}")
+        if f.get("date"):
+            parts.append(f"公告日期 {f['date']}")
+        if f.get("reason"):
+            parts.append(f"原因 {f['reason']}")
+        lines.append("- 业绩预告：" + "，".join(parts))
+    else:
+        lines.append("- 业绩预告：近期无业绩预告")
+    holders = ent.get("holders")
+    if holders:
+        cur = holders.get("current")
+        chg = holders.get("change_ratio")
+        avg_mv = holders.get("avg_mv")
+        parts = [
+            f"截至 {holders.get('date') or '--'}：股东户数 {int(cur):,} 户"
+            if cur is not None else "股东户数 --"
+        ]
+        if chg is not None:
+            parts.append(f"较上次 {chg:+.2f}%")
+        if avg_mv is not None:
+            parts.append(f"户均持股市值 {avg_mv / 1e4:.1f}万")
+        lines.append("- 股东户数：" + "，".join(parts))
+    unlock = ent.get("unlock")
+    if unlock:
+        ups = []
+        for u in unlock:
+            shares = u.get("shares")
+            ratio = u.get("ratio")
+            share_txt = f"{shares / 1e8:.2f}亿股" if shares is not None else "--"
+            ratio_txt = f"占流通市值 {ratio * 100:.2f}%" if ratio is not None else ""
+            ups.append(
+                f"{u.get('date')} 解禁 {share_txt} {ratio_txt}（{u.get('type', '')}）"
+            )
+        lines.append("- 限售解禁：" + "；".join(ups))
+    else:
+        lines.append("- 限售解禁：未来180日无新增解禁记录")
+    return "\n".join(lines)[:1400]
