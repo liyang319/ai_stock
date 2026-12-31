@@ -494,6 +494,74 @@ def get_announcements(code: str, days: int = 7, limit: int = 8) -> list:
     return uniq[:limit]
 
 
+_ANNOUNCEMENT_RISK_RULES = (
+    ("立案", "立案调查"),
+    ("行政处罚", "处罚"),
+    ("处罚", "处罚"),
+    ("减持", "减持"),
+    ("解禁", "限售解禁"),
+    ("预亏", "业绩预亏"),
+    ("首亏", "业绩预亏"),
+    ("下修", "业绩下修"),
+    ("退市", "ST/退市风险"),
+    ("风险警示", "ST/退市风险"),
+    ("ST", "ST/退市风险"),
+    ("问询", "监管问询"),
+    ("关注函", "监管问询"),
+    ("监管函", "监管问询"),
+    ("诉讼", "诉讼仲裁"),
+    ("仲裁", "诉讼仲裁"),
+    ("商誉减值", "商誉/资产减值"),
+    ("计提减值", "商誉/资产减值"),
+    ("减值准备", "商誉/资产减值"),
+    ("质押", "股东质押"),
+    ("冻结", "股份冻结"),
+    ("失信", "失信被执行"),
+    ("被执行", "失信被执行"),
+    ("停牌", "停牌"),
+    ("财务造假", "信息披露违规"),
+    ("虚假记载", "信息披露违规"),
+    ("误导性陈述", "信息披露违规"),
+)
+
+
+def notice_cache_ready(date_str: str | None = None) -> bool:
+    """当日公告缓存是否已就绪。"""
+    date_str = date_str or _today_str()
+    return _notice_path(date_str).exists()
+
+
+def scan_announcement_risks(code: str, days: int = 7) -> list:
+    """规则化扫描公司公告风险关键词（不依赖“结合资讯”开关）。
+
+    返回 [{"flag": 风险标签, "keyword": 命中词, "title": 公告标题, "date": 日期, "type": 类型}]。
+    """
+    try:
+        ensure_notice_cache_async()
+    except Exception:
+        pass
+    anns = get_announcements(code, days=days, limit=60)
+    out = []
+    seen = set()
+    for a in anns:
+        text = f"{a.get('type', '')} {a.get('title', '')}"
+        for kw, flag in _ANNOUNCEMENT_RISK_RULES:
+            if kw and kw in text:
+                key = (flag, a.get("date"), str(a.get("title", ""))[:40])
+                if key in seen:
+                    continue
+                seen.add(key)
+                out.append({
+                    "flag": flag,
+                    "keyword": kw,
+                    "title": str(a.get("title", ""))[:100],
+                    "date": str(a.get("date", "")),
+                    "type": str(a.get("type", "")),
+                })
+    out.sort(key=lambda x: str(x.get("date", "")), reverse=True)
+    return out[:12]
+
+
 def build_announcements_text(code: str, name: str = "") -> str:
     try:
         ensure_notice_cache_async()

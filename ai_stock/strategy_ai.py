@@ -92,6 +92,7 @@ def ai_signal_detail(df=None, code: str | None = None) -> dict | None:
         "resistance": item.get("resistance"),
         "stop_loss": item.get("stop_loss"),
         "risk_flags": item.get("risk_flags") or [],
+        "rule_risk_flags": item.get("rule_risk_flags") or [],
         "evidence": item.get("evidence") or [],
         "reason": item.get("reason") or "",
         "ref_price": item.get("ref_price") or item.get("price"),

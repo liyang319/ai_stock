@@ -2460,7 +2460,14 @@ def run_enabled_strategies(snapshot: dict) -> None:
                 # risk_flags 执行端硬约束（高等级禁止买入，其他风险仓位减半）
                 risk_block = False
                 risk_scale = 1.0
-                risk_flags_val = ai_detail.get("risk_flags") or []
+                risk_flags_val = []
+                for fl_src in (
+                    ai_detail.get("risk_flags") or [],
+                    ai_detail.get("rule_risk_flags") or [],
+                ):
+                    for fl in fl_src:
+                        if str(fl) not in risk_flags_val:
+                            risk_flags_val.append(str(fl))
                 if ai_cfg.get("risk_flag_block", True):
                     risk_block, risk_scale = _ai_risk_flag_effect(risk_flags_val)
                 if action == "买" and risk_block:
@@ -5211,6 +5218,7 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 pass
         try:
             try:
+                news_context.prefetch_caches()
                 news_context.prefetch_stock_extras(selected)
             except Exception:
                 pass
@@ -5456,31 +5464,106 @@ _SINA_INDUSTRY_TO_THS = {
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def _ths_industry_changes(ths_name: str):
-    """同花顺行业指数近5日/近20日涨跌幅（%），返回 (chg5, chg20)。"""
+def _ths_index_stats(kind: str, name: str) -> dict:
+    """同花顺行业/概念指数统计：近5/20日涨跌幅、连续上涨天数。"""
     today = dt.date.today()
     start = (today - dt.timedelta(days=120)).strftime("%Y%m%d")
     end = today.strftime("%Y%m%d")
 
     def _fetch():
+        if kind == "concept":
+            return ak.stock_board_concept_index_ths(
+                symbol=name, start_date=start, end_date=end
+            )
         return ak.stock_board_industry_index_ths(
-            symbol=ths_name, start_date=start, end_date=end
+            symbol=name, start_date=start, end_date=end
         )
 
-    df = _call_with_timeout(_fetch, 10, None, source="ths_industry_index")
+    df = _call_with_timeout(
+        _fetch, 10, None,
+        source="ths_concept_index" if kind == "concept" else "ths_industry_index",
+    )
     if df is None or df.empty or "收盘价" not in df.columns:
-        return (None, None)
+        return {}
     try:
-        close = pd.to_numeric(df.sort_values("日期")["收盘价"], errors="coerce")
+        ser = df.sort_values("日期")
+        close = pd.to_numeric(
+            ser["收盘价"], errors="coerce"
+        ).dropna().reset_index(drop=True)
+        if close.empty:
+            return {}
 
         def chg(n):
             if len(close) > n and close.iloc[-1 - n]:
                 return float((close.iloc[-1] / close.iloc[-1 - n] - 1) * 100)
             return None
 
-        return (chg(5), chg(20))
+        up_days = 0
+        for i in range(len(close) - 1, 0, -1):
+            if close.iloc[i] > close.iloc[i - 1]:
+                up_days += 1
+            else:
+                break
+        last_date = ""
+        try:
+            last_date = pd.to_datetime(ser["日期"].iloc[-1]).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+        return {
+            "chg5": chg(5),
+            "chg20": chg(20),
+            "up_days": up_days,
+            "last_date": last_date,
+        }
     except Exception:
-        return (None, None)
+        return {}
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def _ths_industry_changes(ths_name: str):
+    """同花顺行业指数近5日/近20日涨跌幅（%），返回 (chg5, chg20)。"""
+    st_data = _ths_index_stats("industry", ths_name)
+    return (st_data.get("chg5"), st_data.get("chg20"))
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _ths_concept_names() -> list:
+    """同花顺概念板块名称列表（缓存1天）。"""
+    def _fetch():
+        df = ak.stock_board_concept_name_ths()
+        if df is None or df.empty:
+            return []
+        if "name" in df.columns:
+            return [str(x) for x in df["name"].tolist()]
+        return [str(x) for x in df.iloc[:, 0].tolist()]
+
+    names = _call_with_timeout(_fetch, 20, None, source="ths_concept_names")
+    return names or []
+
+
+def _concept_to_ths(concept: str) -> str | None:
+    """把新浪概念名称匹配到同花顺概念板块名称；无匹配返回 None。"""
+    cname = str(concept or "").strip()
+    if not cname:
+        return None
+    ths = _ths_concept_names()
+    if not ths:
+        return None
+    ths_set = set(ths)
+    if cname in ths_set:
+        return cname
+    if cname.endswith("概念") and cname[:-2] in ths_set:
+        return cname[:-2]
+    if cname + "概念" in ths_set:
+        return cname + "概念"
+    if len(cname) >= 3:
+        matches = [
+            t for t in ths
+            if (cname in t or t in cname) and abs(len(t) - len(cname)) <= 2
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return None
 
 
 def _industry_bench_changes(industry: str):
@@ -5488,15 +5571,46 @@ def _industry_bench_changes(industry: str):
     names = _SINA_INDUSTRY_TO_THS.get(str(industry or ""), [])
     r5s, r20s = [], []
     for nm in names:
-        r5, r20 = _ths_industry_changes(nm)
-        if r5 is not None:
-            r5s.append(r5)
-        if r20 is not None:
-            r20s.append(r20)
+        st_data = _ths_index_stats("industry", nm)
+        if st_data.get("chg5") is not None:
+            r5s.append(st_data["chg5"])
+        if st_data.get("chg20") is not None:
+            r20s.append(st_data["chg20"])
     return (
         sum(r5s) / len(r5s) if r5s else None,
         sum(r20s) / len(r20s) if r20s else None,
     )
+
+
+def _industry_strength_stats(industry: str) -> dict:
+    """行业近5/20日强度、连续上涨天数、板块资金连续净流入天数。"""
+    names = _SINA_INDUSTRY_TO_THS.get(str(industry or ""), [])
+    r5s, r20s, ups = [], [], []
+    for nm in names:
+        st_data = _ths_index_stats("industry", nm)
+        if st_data.get("chg5") is not None:
+            r5s.append(st_data["chg5"])
+        if st_data.get("chg20") is not None:
+            r20s.append(st_data["chg20"])
+        if st_data.get("up_days") is not None:
+            ups.append(st_data["up_days"])
+    streak_days = 0
+    streak_board = ""
+    for nm in names:
+        try:
+            stk = db_log.get_sector_streak(nm)
+            if int(stk.get("days") or 0) > streak_days:
+                streak_days = int(stk.get("days") or 0)
+                streak_board = nm
+        except Exception:
+            pass
+    return {
+        "chg5": sum(r5s) / len(r5s) if r5s else None,
+        "chg20": sum(r20s) / len(r20s) if r20s else None,
+        "up_days": max(ups) if ups else None,
+        "net_inflow_streak": streak_days,
+        "net_inflow_board": streak_board,
+    }
 
 
 def _in_noisy_trade_window(now=None) -> bool:
@@ -5989,22 +6103,72 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
             except Exception:
                 pass
 
-            # 相对同行业（同花顺行业指数等权基准）
+            # 相对同行业（同花顺行业指数等权基准，含5/20日强度、连涨/资金连流入）
             try:
                 industry = news_context.get_stock_industry(code, name)
-                i5, i20 = _industry_bench_changes(industry)
+                ind_st = _industry_strength_stats(industry)
+                i5, i20 = ind_st.get("chg5"), ind_st.get("chg20")
                 s5, s20 = chg(5), chg(20)
+                base_parts = []
+                if i5 is not None and i20 is not None:
+                    base_parts.append(
+                        f"行业[{industry}] 近5日 {i5:+.1f}%，近20日 {i20:+.1f}%"
+                    )
+                elif i5 is not None:
+                    base_parts.append(f"行业[{industry}] 近5日 {i5:+.1f}%")
+                elif i20 is not None:
+                    base_parts.append(f"行业[{industry}] 近20日 {i20:+.1f}%")
+                if ind_st.get("up_days") is not None:
+                    base_parts.append(f"连续上涨 {ind_st['up_days']} 天")
+                if ind_st.get("net_inflow_streak"):
+                    base_parts.append(
+                        f"资金连续净流入 {ind_st['net_inflow_streak']} 天"
+                        f"（{ind_st.get('net_inflow_board', '')}）"
+                    )
                 ind_rel = []
                 if s5 is not None and i5 is not None:
-                    ind_rel.append(
-                        f"近5日相对行业超额 {s5 - i5:+.1f}%（行业[{industry}] {i5:+.1f}%）"
-                    )
+                    ind_rel.append(f"近5日相对行业超额 {s5 - i5:+.1f}%")
                 if s20 is not None and i20 is not None:
-                    ind_rel.append(
-                        f"近20日相对行业超额 {s20 - i20:+.1f}%（行业[{industry}] {i20:+.1f}%）"
-                    )
-                if ind_rel:
-                    lines.append("- 相对行业：" + "；".join(ind_rel))
+                    ind_rel.append(f"近20日相对行业超额 {s20 - i20:+.1f}%")
+                if base_parts or ind_rel:
+                    txt = "- 行业强度与相对行业："
+                    if base_parts:
+                        txt += "，".join(base_parts)
+                        if ind_rel:
+                            txt += "；"
+                    if ind_rel:
+                        txt += "；".join(ind_rel)
+                    lines.append(txt)
+            except Exception:
+                pass
+
+            # 概念 5/20日强度与相对概念超额
+            try:
+                s5, s20 = chg(5), chg(20)
+                shown_con = 0
+                for cname in stock_concepts[:6]:
+                    if shown_con >= 2:
+                        break
+                    ths_c = _concept_to_ths(cname)
+                    if not ths_c:
+                        continue
+                    cst = _ths_index_stats("concept", ths_c)
+                    c5, c20 = cst.get("chg5"), cst.get("chg20")
+                    cup = cst.get("up_days")
+                    if c5 is None and c20 is None:
+                        continue
+                    parts_c = [f"概念[{cname}] 近5日 {fp(c5)}，近20日 {fp(c20)}"]
+                    if cup is not None:
+                        parts_c.append(f"连续上涨 {cup} 天")
+                    rel_c = []
+                    if s5 is not None and c5 is not None:
+                        rel_c.append(f"近5日超额 {s5 - c5:+.1f}%")
+                    if s20 is not None and c20 is not None:
+                        rel_c.append(f"近20日超额 {s20 - c20:+.1f}%")
+                    if rel_c:
+                        parts_c.append("个股相对概念 " + "，".join(rel_c))
+                    lines.append("- 概念强度：" + "；".join(parts_c))
+                    shown_con += 1
             except Exception:
                 pass
 
@@ -6082,6 +6246,26 @@ def _stock_ai_context(code, name, spot, flow, cap_map, main_map,
                     f"（优于 {better:.0f}%）"
                 )
                 shown += 1
+    except Exception:
+        pass
+
+    # 规则化公司公告风险扫描（无论是否勾选“结合资讯”都执行）
+    try:
+        if news_context.notice_cache_ready():
+            ann_risks = news_context.scan_announcement_risks(code, days=7)
+        else:
+            ann_risks = []
+            missing.append("公告风险扫描")
+        if ann_risks:
+            scan_parts = []
+            for ar in ann_risks[:4]:
+                fl = str(ar.get("flag") or "")
+                dt_s = str(ar.get("date") or "")
+                title_s = str(ar.get("title") or "")[:36]
+                scan_parts.append(f"{fl}（{dt_s} {title_s}）")
+                if fl and fl not in rule_risks:
+                    rule_risks.append(fl)
+            lines.append("- 公告风险扫描：" + "；".join(scan_parts))
     except Exception:
         pass
 
@@ -6541,10 +6725,12 @@ def _ai_exec_config() -> dict:
 
 _AI_RISK_BLOCK_KEYWORDS = (
     "ST", "退市", "立案", "处罚", "停牌", "预亏", "下修", "财务造假", "重大违法",
+    "信息披露违规", "虚假记载", "误导性陈述",
 )
 _AI_RISK_HALF_KEYWORDS = (
     "减持", "解禁", "连续涨停", "炸板", "流动性", "重大事件", "不确定",
-    "高波动", "数据缺失",
+    "高波动", "数据缺失", "问询", "关注函", "监管函", "诉讼", "仲裁",
+    "商誉", "减值", "质押", "冻结", "失信", "被执行",
 )
 
 
@@ -6597,6 +6783,21 @@ def _log_ai_exec_note(code: str, stock: str, action: str, message: str,
         add_log(f"AI建议[{code} {stock}] {action}：{message}", "info")
     except Exception:
         pass
+
+
+def _rule_risk_flags_for_code(code: str, name: str = "") -> list[str]:
+    """执行端规则风险标签：ST 名称 + 公告风险关键词扫描（不依赖资讯开关）。"""
+    flags = []
+    if "ST" in str(name).upper():
+        flags.append("ST/退市风险")
+    try:
+        for ar in news_context.scan_announcement_risks(code, days=7):
+            fl = str(ar.get("flag") or "").strip()
+            if fl and fl not in flags:
+                flags.append(fl)
+    except Exception:
+        pass
+    return flags
 
 
 _AI_BROAD_CONCEPTS = {
@@ -6844,6 +7045,7 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
         date_str = dt.date.today().strftime("%Y-%m-%d")
         try:
             try:
+                news_context.prefetch_caches()
                 news_context.prefetch_stock_extras(codes)
             except Exception:
                 pass
@@ -6958,9 +7160,13 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                         if pd.notna(pv) and pv > 0:
                             price_map[str(ck)] = float(pv)
                 # 记录建议生成时的参考价（执行端用于价格漂移/过期校验）
+                # 及规则化公告/ST 风险标签（执行端硬约束使用）
                 for ck, item in (advice or {}).items():
                     if isinstance(item, dict):
                         item["ref_price"] = price_map.get(str(ck))
+                        item["rule_risk_flags"] = _rule_risk_flags_for_code(
+                            str(ck), names.get(str(ck), str(ck))
+                        )
                 try:
                     sent_now = _sentiment_score(
                         snap.get("breadth"),
@@ -7008,6 +7214,7 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                         "resistance": item.get("resistance"),
                         "stop_loss": item.get("stop_loss"),
                         "risk_flags": item.get("risk_flags") or [],
+                        "rule_risk_flags": item.get("rule_risk_flags") or [],
                         "evidence": item.get("evidence") or [],
                         "sentiment_score": sent_score,
                         "regime": regime_label,
@@ -7752,6 +7959,86 @@ def _stock_extra_preview(code: str, name: str = "") -> list[str]:
         lines.append("- **业绩预告/股东户数/解禁**：" + extras_txt)
     except Exception:
         lines.append("- **业绩预告/股东户数/解禁**：获取失败")
+
+    # 行业/概念 5/20日强度与相对超额
+    s5 = s20 = None
+    try:
+        if daily is not None and not daily.empty:
+            cl = pd.to_numeric(
+                daily.sort_values("日期")["收盘"], errors="coerce"
+            ).dropna().reset_index(drop=True)
+            if len(cl) > 5 and cl.iloc[-6]:
+                s5 = float((cl.iloc[-1] / cl.iloc[-6] - 1) * 100)
+            if len(cl) > 20 and cl.iloc[-21]:
+                s20 = float((cl.iloc[-1] / cl.iloc[-21] - 1) * 100)
+    except Exception:
+        s5 = s20 = None
+    try:
+        ind_name = news_context.get_stock_industry(code, name)
+        ind_st = _industry_strength_stats(ind_name)
+        parts = []
+        if ind_st.get("chg5") is not None:
+            parts.append(f"近5日 {_fp(ind_st['chg5'])}")
+        if ind_st.get("chg20") is not None:
+            parts.append(f"近20日 {_fp(ind_st['chg20'])}")
+        if ind_st.get("up_days") is not None:
+            parts.append(f"连续上涨 {ind_st['up_days']} 天")
+        if ind_st.get("net_inflow_streak"):
+            parts.append(f"资金连续净流入 {ind_st['net_inflow_streak']} 天")
+        if s5 is not None and ind_st.get("chg5") is not None:
+            parts.append(f"个股近5日超额 {s5 - ind_st['chg5']:+.1f}%")
+        if s20 is not None and ind_st.get("chg20") is not None:
+            parts.append(f"个股近20日超额 {s20 - ind_st['chg20']:+.1f}%")
+        if parts:
+            lines.append(f"- **行业强度**：[{ind_name}] " + "，".join(parts))
+    except Exception:
+        pass
+    try:
+        shown_c = 0
+        for cname in concepts[:6]:
+            if shown_c >= 2:
+                break
+            ths_c = _concept_to_ths(cname)
+            if not ths_c:
+                continue
+            cst = _ths_index_stats("concept", ths_c)
+            c5, c20 = cst.get("chg5"), cst.get("chg20")
+            if c5 is None and c20 is None:
+                continue
+            parts = [f"近5日 {_fp(c5)}", f"近20日 {_fp(c20)}"]
+            if cst.get("up_days") is not None:
+                parts.append(f"连续上涨 {cst['up_days']} 天")
+            if s5 is not None and c5 is not None:
+                parts.append(f"个股近5日超额 {s5 - c5:+.1f}%")
+            if s20 is not None and c20 is not None:
+                parts.append(f"个股近20日超额 {s20 - c20:+.1f}%")
+            lines.append(f"- **概念强度**：[{cname}] " + "，".join(parts))
+            shown_c += 1
+    except Exception:
+        pass
+
+    # 规则化公告风险扫描（与 AI 分析/建议实际使用口径一致）
+    try:
+        if news_context.notice_cache_ready():
+            ann_risks = news_context.scan_announcement_risks(code, days=7)
+            if ann_risks:
+                scan_parts = []
+                for ar in ann_risks[:5]:
+                    fl = str(ar.get("flag") or "")
+                    dt_s = str(ar.get("date") or "")
+                    title_s = str(ar.get("title") or "")[:40]
+                    scan_parts.append(f"{fl}（{dt_s} {title_s}）")
+                lines.append("- **公告风险扫描**：" + "；".join(scan_parts))
+            else:
+                lines.append("- **公告风险扫描**：近7日已缓存公告未命中风险关键词")
+        else:
+            lines.append("- **公告风险扫描**：当日公告缓存准备中（后台抓取）")
+            try:
+                news_context.ensure_notice_cache_async()
+            except Exception:
+                pass
+    except Exception:
+        lines.append("- **公告风险扫描**：获取失败")
     return lines
 
 
@@ -7790,6 +8077,7 @@ def _render_latest_ai_advice(name_map: dict) -> None:
                         "resistance": rec.get("resistance"),
                         "stop_loss": rec.get("stop_loss"),
                         "risk_flags": rec.get("risk_flags") or [],
+                        "rule_risk_flags": rec.get("rule_risk_flags") or [],
                         "evidence": rec.get("evidence") or [],
                         "reason": rec.get("reason") or "",
                     }
@@ -7836,11 +8124,40 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             conf_txt = f"{float(conf):.2f}"
         except Exception:
             conf_txt = "--"
-        rf = item.get("risk_flags")
-        if isinstance(rf, list):
-            rf_txt = "、".join(str(x) for x in rf) or "--"
-        else:
-            rf_txt = str(rf or "--")
+        model_flags = []
+        rule_flags = []
+        for _rf_src in (item.get("risk_flags"),):
+            if isinstance(_rf_src, list):
+                for _x in _rf_src:
+                    if str(_x).strip() and str(_x) not in model_flags:
+                        model_flags.append(str(_x))
+            elif _rf_src:
+                if str(_rf_src) not in model_flags:
+                    model_flags.append(str(_rf_src))
+        for _rf_src in (item.get("rule_risk_flags"),):
+            if isinstance(_rf_src, list):
+                for _x in _rf_src:
+                    if str(_x).strip() and str(_x) not in rule_flags:
+                        rule_flags.append(str(_x))
+            elif _rf_src:
+                if str(_rf_src) not in rule_flags:
+                    rule_flags.append(str(_rf_src))
+        rf_parts = []
+        if rule_flags:
+            rf_parts.append(
+                "<span style='display:inline-block;background:#fee2e2;"
+                "color:#b91c1c;border:1px solid #fecaca;border-radius:4px;"
+                "padding:1px 6px;margin-bottom:4px;font-weight:600;"
+                "font-size:0.8rem'>规则：" + _esc_cell("、".join(rule_flags)) + "</span>"
+            )
+        if model_flags:
+            rf_parts.append(
+                "<span style='display:inline-block;background:#fff7ed;"
+                "color:#c2410c;border:1px solid #fed7aa;border-radius:4px;"
+                "padding:1px 6px;margin-bottom:4px;font-size:0.8rem'>AI："
+                + _esc_cell("、".join(model_flags)) + "</span>"
+            )
+        rf_html = "<br>".join(rf_parts) if rf_parts else "--"
         ev = item.get("evidence")
         if isinstance(ev, list):
             ev_txt = "；".join(str(x) for x in ev) or "--"
@@ -7866,7 +8183,7 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             f"<td style='text-align:center'>{_esc_cell(conf_txt)}</td>"
             f"<td style='text-align:center'>{_esc_cell(item.get('horizon') or '--')}</td>"
             f"<td>{price_html}</td>"
-            f"<td>{_esc_cell(rf_txt)}</td>"
+            f"<td>{rf_html}</td>"
             f"<td>{_esc_cell(ev_txt)}</td>"
             f"<td>{_esc_cell(str(item.get('reason') or '--'))}</td>"
             "</tr>"
@@ -7924,6 +8241,10 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             cap += f" · 提示：{signals.get('error')}"
         st.caption(cap)
         st.markdown(table_html, unsafe_allow_html=True)
+        st.caption(
+            "风险标记：红色「规则」=公告/ST 规则扫描标签（执行端硬约束依据）；"
+            "橙色「AI」=模型识别的风险标签。"
+        )
         refs = signals.get("references") or []
         if refs:
             st.caption(f"参考资讯 {len(refs)} 条")
@@ -8061,11 +8382,10 @@ def _render_hit_stat_table(title: str, by_group: dict) -> None:
 def page_ai() -> None:
     st.title("🤖 AI 分析")
     _bootstrap_state()
-    if _ai_use_news():
-        try:
-            news_context.prefetch_caches()  # 后台预热公告/行业/龙虎榜/概念/融资融券
-        except Exception:
-            pass
+    try:
+        news_context.prefetch_caches()  # 后台预热公告/行业/龙虎榜/概念/融资融券
+    except Exception:
+        pass
     try:
         news_context.prefetch_stock_extras(
             list(st.session_state.get("watchlist", []))
@@ -8878,8 +9198,9 @@ def page_help() -> None:
 - 业绩预告：预告类型、变动幅度、预测指标、公告日期、原因。
 - 股东户数：最新截止日户数、较上次增减比例、户均持股市值。
 - 限售解禁：未来180日内（含近30日）最多3笔解禁日期、数量、占流通市值比例、类型。
-- 概念与排名：概念板块归属；行业/概念内**当日涨跌幅排名**与优于同行百分比。
+- 概念与排名：概念板块归属；行业/概念内**当日涨跌幅排名**与优于同行百分比；**行业/概念 5/20日强度**（同花顺行业/概念指数近5/20日涨跌幅、连续上涨天数、板块资金连续净流入天数）及个股相对行业/概念指数5/20日超额（概念名自动匹配同花顺概念，匹配不到则跳过）。
 - 资讯与事件（需勾选「结合资讯」）：公司公告、个股/行业新闻、宏观/地缘/突发快讯、事件→板块规则匹配、资讯情绪分；同时输出规则风险标记（ST/退市风险、连续涨停高位、炸板/跌停、营收或净利同比大幅下滑等）。
+- 规则化公告风险扫描（始终执行，不依赖「结合资讯」）：对近7日已缓存公告按关键词（立案、处罚、减持、解禁、预亏、下修、退市/ST、问询/关注函/监管函、诉讼仲裁、商誉/减值、质押、冻结、失信、停牌、信息披露违规）扫描生成 `rule_risk_flags`，写入个股上下文并随 AI建议落盘；执行端与模型 `risk_flags` 合并做硬约束（高等级禁止买入、其他仓位减半）。
 
 #### 5. 数据缺失与可靠性
 - 数据超时/失败/缓存未就绪时，上下文末尾有「数据缺失/降级」标记；提示词要求模型不得臆测，关键数据缺失时降低置信度或倾向持有/观望。
