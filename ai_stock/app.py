@@ -180,6 +180,11 @@ AI_RISK_EVENTS_FILE = Path(
         "AI_RISK_EVENTS_FILE", Path(__file__).with_name("ai_risk_events.jsonl")
     )
 )
+AI_USAGE_LOG_FILE = Path(
+    os.environ.get(
+        "AI_USAGE_LOG_FILE", Path(__file__).with_name("ai_usage_log.jsonl")
+    )
+)
 
 
 def normalize_code(raw: str) -> str:
@@ -5148,11 +5153,16 @@ def page_paper() -> None:
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 
 
-def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat",
-                   system: str | None = None, json_mode: bool = False) -> str:
-    """调用 DeepSeek Chat Completion 接口，返回分析文本。"""
+def _call_deepseek_meta(api_key: str, prompt: str, model: str = "deepseek-chat",
+                        system: str | None = None, json_mode: bool = False,
+                        temperature: float = 0.5, purpose: str = "") -> dict:
+    """调用 DeepSeek Chat Completion，返回内容/usage/耗时/模型等元数据并记录成本。"""
     import requests
 
+    block = _ai_budget_block_reason()
+    if block:
+        raise RuntimeError(block)
+    t0 = time.time()
     payload = {
         "model": model,
         "messages": [
@@ -5165,7 +5175,7 @@ def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat",
             },
             {"role": "user", "content": prompt},
         ],
-        "temperature": 0.5,
+        "temperature": float(temperature),
         "stream": False,
     }
     if json_mode:
@@ -5179,10 +5189,37 @@ def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat",
         json=payload,
         timeout=120,
     )
+    elapsed = time.time() - t0
     if resp.status_code != 200:
         raise RuntimeError(f"DeepSeek 接口返回 {resp.status_code}: {resp.text[:200]}")
     data = resp.json()
-    return data["choices"][0]["message"]["content"]
+    content = data["choices"][0]["message"]["content"]
+    usage = data.get("usage") or {}
+    meta = {
+        "content": content,
+        "usage": usage,
+        "elapsed": elapsed,
+        "model": model,
+        "purpose": purpose,
+        "temperature": float(temperature),
+        "ts": time.time(),
+    }
+    try:
+        _record_ai_call(meta)
+    except Exception:
+        pass
+    return meta
+
+
+def _call_deepseek(api_key: str, prompt: str, model: str = "deepseek-chat",
+                   system: str | None = None, json_mode: bool = False,
+                   temperature: float = 0.5, purpose: str = "") -> str:
+    """调用 DeepSeek Chat Completion 接口，返回分析文本（兼容旧调用）。"""
+    meta = _call_deepseek_meta(
+        api_key, prompt, model=model, system=system,
+        json_mode=json_mode, temperature=temperature, purpose=purpose,
+    )
+    return meta["content"]
 
 
 def _read_ai_job() -> dict:
@@ -5216,7 +5253,10 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 add_script_run_ctx(ctx=ctx)
             except Exception:
                 pass
+        timing = {}
+        t_worker_start = time.time()
         try:
+            _update_ai_job_stage(job_id, "准备行情数据")
             try:
                 news_context.prefetch_caches()
                 news_context.prefetch_stock_extras(selected)
@@ -5236,9 +5276,13 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 )
                 prev5_map[c] = sum(vols) / len(vols) if vols else None
                 prev_day_map[c] = vols[0] if vols else None
+            _update_ai_job_stage(job_id, "构建大盘与个股分析素材")
             market_text = _time_context_text() + "\n\n" + _market_ai_context(snap)
             stock_texts = []
-            for c in selected:
+            for _idx_c, c in enumerate(selected, start=1):
+                _update_ai_job_stage(
+                    job_id, f"构建个股分析素材（{_idx_c}/{len(selected)}）"
+                )
                 nm = name_map.get(c, c)
                 txt = _call_with_timeout(
                     lambda c=c, nm=nm: _stock_ai_context(
@@ -5254,6 +5298,7 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                 stock_texts.append(txt)
             references = []
             if _ai_use_news():
+                _update_ai_job_stage(job_id, "抓取资讯（公告/新闻/快讯）")
                 def _build_news():
                     news_context.prefetch_caches()
                     m_news = news_context.build_market_news_text()
@@ -5281,21 +5326,33 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
             market_text = _compact_context_text(market_text, 6000)
             stock_texts = [_compact_context_text(t, 4200) for t in stock_texts]
             prompt = _build_ai_prompt(market_text, stock_texts)
-            result = _call_deepseek(api_key, prompt)
+            sampling_cfg = _ai_sampling_config()
+            manual_temp = float(sampling_cfg.get("manual_temperature", 0.5))
+            _update_ai_job_stage(job_id, "生成分析（阶段1）")
+            meta_gen = _call_deepseek_meta(
+                api_key, prompt,
+                temperature=manual_temp, purpose="manual_analyze",
+            )
+            result = meta_gen["content"]
+            timing["generate"] = round(float(meta_gen.get("elapsed") or 0), 2)
             review_used = False
             if _ai_two_stage_enabled():
                 try:
                     review_used = True
+                    _update_ai_job_stage(job_id, "第二阶段复核（审校）")
                     review_prompt = _build_ai_review_prompt(
                         market_text, stock_texts, result
                     )
-                    review = _call_deepseek(
+                    meta_rev = _call_deepseek_meta(
                         api_key, review_prompt,
                         system=(
                             "你是严谨的A股分析审校助手，只依据给定数据核对与挑错，"
                             "不臆造信息。"
                         ),
+                        temperature=manual_temp, purpose="manual_review",
                     )
+                    review = meta_rev["content"]
+                    timing["review"] = round(float(meta_rev.get("elapsed") or 0), 2)
                     if review and review.strip():
                         result = (
                             result.rstrip()
@@ -5304,30 +5361,52 @@ def _start_ai_job(job_id: str, api_key: str, selected: list[str],
                         )
                 except Exception:
                     pass
+            timing["total"] = round(time.time() - t_worker_start, 2)
             job = _read_ai_job()
             if job.get("id") == job_id:
                 job.update({
                     "status": "done",
+                    "stage": "完成",
                     "result": result,
                     "error": "",
                     "references": references,
                     "prompt_version": AI_PROMPT_VERSION,
                     "model": AI_MODEL_NAME,
                     "two_stage": review_used,
+                    "timing": timing,
                     "finished_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 })
                 _write_ai_job(job)
         except Exception as exc:
+            timing["total"] = round(time.time() - t_worker_start, 2)
             job = _read_ai_job()
             if job.get("id") == job_id:
                 job.update({
                     "status": "error",
+                    "stage": "失败",
                     "error": str(exc),
+                    "timing": timing,
                     "finished_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 })
                 _write_ai_job(job)
 
     threading.Thread(target=worker, daemon=True).start()
+
+
+def _update_ai_job_stage(job_id: str, stage: str,
+                         extra: dict | None = None) -> None:
+    """更新后台 AI分析任务当前阶段（供页面实时显示进度）。"""
+    try:
+        job = _read_ai_job()
+        if job.get("id") != job_id:
+            return
+        job["stage"] = stage
+        job["stage_ts"] = time.time()
+        if extra:
+            job.update(extra)
+        _write_ai_job(job)
+    except Exception:
+        pass
 
 
 def _ai_job_running(job: dict) -> bool:
@@ -5348,13 +5427,27 @@ def _ai_job_running(job: dict) -> bool:
 
 @st.fragment(run_every=2)
 def _poll_ai_job() -> None:
-    """轮询后台分析任务：进行中则提示，完成后整页刷新以显示结果。"""
+    """轮询后台分析任务：进行中则提示当前阶段/耗时，完成后整页刷新以显示结果。"""
     job = _read_ai_job()
     if _ai_job_running(job):
         codes = "、".join(job.get("selected") or [])
+        stage = job.get("stage") or "准备中"
+        elapsed_txt = ""
+        try:
+            started_ts = float(job.get("started_ts") or 0)
+            if started_ts > 0:
+                elapsed = time.time() - started_ts
+            else:
+                started_dt = dt.datetime.strptime(
+                    job.get("started_at") or "", "%Y-%m-%d %H:%M:%S"
+                )
+                elapsed = (dt.datetime.now() - started_dt).total_seconds()
+            elapsed_txt = f"，已用时 {elapsed:.0f}s"
+        except Exception:
+            elapsed_txt = ""
         st.info(
-            f"AI 正在分析中…（{codes or '已选股票'}，开始于 {job.get('started_at', '')}）"
-            "，可切换页面，稍后回来查看结果。"
+            f"AI 正在分析中…（{codes or '已选股票'}，开始于 {job.get('started_at', '')}）\n\n"
+            f"当前阶段：**{stage}**{elapsed_txt}；可切换页面，稍后回来查看结果。"
         )
     else:
         st.rerun(scope="app")
@@ -5375,6 +5468,17 @@ def _render_ai_result(job: dict) -> None:
             k = r.get("kind", "资讯")
             counts[k] = counts.get(k, 0) + 1
         meta.append("已结合资讯：" + "、".join(f"{k} {v} 条" for k, v in counts.items()))
+    timing = job.get("timing") or {}
+    if timing:
+        tparts = []
+        if timing.get("generate") is not None:
+            tparts.append(f"生成 {timing['generate']}s")
+        if timing.get("review") is not None:
+            tparts.append(f"复核 {timing['review']}s")
+        if timing.get("total") is not None:
+            tparts.append(f"总耗时 {timing['total']}s")
+        if tparts:
+            meta.append("耗时：" + " / ".join(tparts))
     if meta:
         st.caption("　·　".join(meta))
     st.markdown(job.get("result") or "")
@@ -6723,6 +6827,141 @@ def _ai_exec_config() -> dict:
     }
 
 
+def _ai_sampling_config() -> dict:
+    """采样/一致性/成本控制配置（ai_config.json，带默认值）。"""
+    cfg = load_ai_config()
+
+    def _f(key, default, lo, hi):
+        try:
+            v = float(cfg.get(key, default))
+        except Exception:
+            v = default
+        return min(max(v, lo), hi)
+
+    def _b(key, default):
+        try:
+            return bool(cfg.get(key, default))
+        except Exception:
+            return default
+
+    return {
+        "manual_temperature": _f("ai_manual_temperature", 0.5, 0.0, 1.5),
+        "advice_temperature": _f("ai_advice_temperature", 0.2, 0.0, 1.5),
+        "consistency_check": _b("ai_consistency_check", True),
+        "daily_call_limit": int(_f("ai_daily_call_limit", 100, 0, 100000)),
+        "daily_budget": _f("ai_daily_budget", 20.0, 0.0, 100000.0),
+        "price_input_per_m": _f("ai_price_input_per_m", 2.0, 0.0, 10000.0),
+        "price_output_per_m": _f("ai_price_output_per_m", 8.0, 0.0, 10000.0),
+    }
+
+
+def _append_usage_log(rec: dict) -> None:
+    if not rec:
+        return
+    try:
+        AI_USAGE_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with AI_USAGE_LOG_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _load_usage_log() -> list[dict]:
+    try:
+        if not AI_USAGE_LOG_FILE.exists():
+            return []
+        out = []
+        for line in AI_USAGE_LOG_FILE.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(data, dict):
+                out.append(data)
+        return out
+    except Exception:
+        return []
+
+
+def _ai_usage_summary(date_str: str | None = None) -> dict:
+    """按日汇总 DeepSeek 调用：次数、tokens、估算费用、平均耗时与最近记录。"""
+    target = date_str or dt.date.today().strftime("%Y-%m-%d")
+    recs = [
+        r for r in _load_usage_log()
+        if str(r.get("date") or "") == target
+    ]
+    prompt_tokens = sum(int(r.get("prompt_tokens") or 0) for r in recs)
+    completion_tokens = sum(int(r.get("completion_tokens") or 0) for r in recs)
+    total_tokens = sum(int(r.get("total_tokens") or 0) for r in recs)
+    cost = sum(float(r.get("cost_cny") or 0) for r in recs)
+    elapsed_vals = [
+        float(r.get("elapsed") or 0) for r in recs
+        if r.get("elapsed") is not None
+    ]
+    return {
+        "date": target,
+        "calls": len(recs),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "cost_cny": cost,
+        "avg_elapsed": (
+            sum(elapsed_vals) / len(elapsed_vals) if elapsed_vals else None
+        ),
+        "recent": recs[-20:],
+    }
+
+
+def _ai_budget_block_reason() -> str | None:
+    """检查每日调用次数 / 预算上限；超限返回原因，否则 None。"""
+    cfg = _ai_sampling_config()
+    summary = _ai_usage_summary()
+    limit = int(cfg.get("daily_call_limit") or 0)
+    if limit > 0 and summary["calls"] >= limit:
+        return (
+            f"已达到每日 DeepSeek 调用上限 {limit} 次"
+            f"（今日已调用 {summary['calls']} 次）"
+        )
+    budget = float(cfg.get("daily_budget") or 0)
+    if budget > 0 and float(summary["cost_cny"]) >= budget:
+        return (
+            f"已达到每日 DeepSeek 预算上限 ¥{budget:.2f}"
+            f"（今日预估费用 ¥{summary['cost_cny']:.2f}）"
+        )
+    return None
+
+
+def _record_ai_call(meta: dict) -> None:
+    cfg = _ai_sampling_config()
+    usage = meta.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    completion_tokens = int(usage.get("completion_tokens") or 0)
+    total_tokens = int(
+        usage.get("total_tokens") or (prompt_tokens + completion_tokens)
+    )
+    cost = (
+        prompt_tokens * float(cfg.get("price_input_per_m") or 0)
+        + completion_tokens * float(cfg.get("price_output_per_m") or 0)
+    ) / 1_000_000
+    now = dt.datetime.now()
+    _append_usage_log({
+        "ts": meta.get("ts") or time.time(),
+        "datetime": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "date": now.strftime("%Y-%m-%d"),
+        "model": meta.get("model") or AI_MODEL_NAME,
+        "purpose": meta.get("purpose") or "",
+        "temperature": meta.get("temperature"),
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "cost_cny": round(cost, 6),
+        "elapsed": round(float(meta.get("elapsed") or 0), 3),
+    })
+
+
 _AI_RISK_BLOCK_KEYWORDS = (
     "ST", "退市", "立案", "处罚", "停牌", "预亏", "下修", "财务造假", "重大违法",
     "信息披露违规", "虚假记载", "误导性陈述",
@@ -7043,6 +7282,8 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 pass
         now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         date_str = dt.date.today().strftime("%Y-%m-%d")
+        timing = {}
+        t_worker_start = time.time()
         try:
             try:
                 news_context.prefetch_caches()
@@ -7116,15 +7357,114 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
             market_text = _compact_context_text(market_text, 6000)
             stock_texts = [_compact_context_text(t, 4200) for t in stock_texts]
             prompt = _build_ai_advice_prompt(market_text, stock_texts, codes)
-            text = _call_deepseek(
+            sampling_cfg = _ai_sampling_config()
+            advice_temp = float(sampling_cfg.get("advice_temperature", 0.2))
+            meta_gen = _call_deepseek_meta(
                 api_key, prompt, json_mode=True,
                 system="你是严谨的A股行情分析助手，只依据给定数据，严格按指定JSON格式输出，不臆造数据。",
+                temperature=advice_temp, purpose="advice_generate",
             )
+            timing["generate"] = round(float(meta_gen.get("elapsed") or 0), 2)
+            text = meta_gen.get("content") or ""
             advice = _parse_ai_advice(text, codes)
             actionable = {
                 k: v for k, v in (advice or {}).items()
                 if isinstance(v, dict) and v.get("action") in ("买", "卖")
             }
+            # 二次独立采样一致性检查：对买/卖建议（含阈值附近临界置信度）再采样一次，分歧降级为持有/观望
+            consistency_used = False
+            sample_disagree_codes = []
+            if actionable and sampling_cfg.get("consistency_check", True):
+                try:
+                    consistency_used = True
+                    code_index = {str(c): i for i, c in enumerate(codes)}
+                    act_codes_s2 = list(actionable.keys())
+                    sub_texts = [
+                        stock_texts[code_index[c]]
+                        for c in act_codes_s2 if c in code_index
+                    ]
+                    sample_prompt = _build_ai_advice_prompt(
+                        market_text, sub_texts, act_codes_s2
+                    )
+                    meta_s2 = _call_deepseek_meta(
+                        api_key, sample_prompt, json_mode=True,
+                        system=(
+                            "你是严谨的A股行情分析助手，只依据给定数据独立给出判断，"
+                            "严格按指定JSON格式输出，不臆造数据。"
+                        ),
+                        temperature=advice_temp, purpose="advice_consistency",
+                    )
+                    timing["consistency"] = round(
+                        float(meta_s2.get("elapsed") or 0), 2
+                    )
+                    advice_s2 = _parse_ai_advice(
+                        meta_s2.get("content") or "", act_codes_s2
+                    )
+                    merged_s2 = dict(advice)
+                    for ck in act_codes_s2:
+                        a1 = advice.get(ck)
+                        a2 = advice_s2.get(ck)
+                        if not isinstance(a1, dict):
+                            continue
+                        act1 = a1.get("action")
+                        act2 = a2.get("action") if isinstance(a2, dict) else None
+                        if act2 == act1 and act2 in ("买", "卖"):
+                            try:
+                                c1 = float(a1.get("confidence") or 0)
+                                c2 = float(a2.get("confidence") or 0)
+                                a1_new = dict(a1)
+                                a1_new["confidence"] = round((c1 + c2) / 2, 3)
+                                flags = list(a1.get("risk_flags") or [])
+                                for x in (a2.get("risk_flags") or []):
+                                    if x not in flags:
+                                        flags.append(x)
+                                a1_new["risk_flags"] = flags
+                                evs = list(a1.get("evidence") or [])
+                                for x in (a2.get("evidence") or []):
+                                    if x not in evs:
+                                        evs.append(x)
+                                a1_new["evidence"] = evs
+                                merged_s2[ck] = a1_new
+                            except Exception:
+                                merged_s2[ck] = a1
+                        else:
+                            c1 = 0.0
+                            try:
+                                c1 = float(a1.get("confidence") or 0)
+                            except Exception:
+                                c1 = 0.0
+                            c2 = 0.0
+                            if isinstance(a2, dict):
+                                try:
+                                    c2 = float(a2.get("confidence") or 0)
+                                except Exception:
+                                    c2 = 0.0
+                            flags = list(a1.get("risk_flags") or [])
+                            if "多次采样分歧" not in flags:
+                                flags.append("多次采样分歧")
+                            merged_s2[ck] = {
+                                "action": "持有",
+                                "confidence": round(min(c1, c2, 0.5), 3),
+                                "reason": (
+                                    f"二次独立采样结果不一致，降级为持有/观望"
+                                    f"（首次：{act1}，二次：{act2 or '无结果'}）；"
+                                    f"原建议理由：{a1.get('reason', '')}"
+                                )[:200],
+                                "horizon": a1.get("horizon") or "",
+                                "support": a1.get("support"),
+                                "resistance": a1.get("resistance"),
+                                "stop_loss": a1.get("stop_loss"),
+                                "risk_flags": flags,
+                                "evidence": a1.get("evidence") or [],
+                            }
+                            sample_disagree_codes.append(ck)
+                    advice = merged_s2
+                    actionable = {
+                        k: v for k, v in advice.items()
+                        if isinstance(v, dict) and v.get("action") in ("买", "卖")
+                    }
+                except Exception:
+                    pass
             two_stage_used = False
             if actionable and _ai_two_stage_enabled():
                 try:
@@ -7133,15 +7473,21 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                     review_prompt = _build_ai_advice_review_prompt(
                         market_text, stock_texts, act_codes, actionable
                     )
-                    review_text = _call_deepseek(
+                    meta_rev = _call_deepseek_meta(
                         api_key, review_prompt, json_mode=True,
                         system=(
                             "你是独立、严格的风控审校（Risk Manager），只依据给定数据审查"
                             "买/卖建议，命中红线必须否决买入或降低置信度，严格输出JSON，"
                             "不臆造数据。"
                         ),
+                        temperature=advice_temp, purpose="advice_review",
                     )
-                    reviewed = _parse_ai_advice(review_text, act_codes)
+                    timing["review"] = round(
+                        float(meta_rev.get("elapsed") or 0), 2
+                    )
+                    reviewed = _parse_ai_advice(
+                        meta_rev.get("content") or "", act_codes
+                    )
                     if reviewed:
                         merged = dict(advice)
                         for ck in act_codes:
@@ -7222,10 +7568,13 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                         "prompt_version": AI_PROMPT_VERSION,
                         "model": AI_MODEL_NAME,
                         "two_stage": bool(two_stage_used),
+                        "consistency_check": bool(consistency_used),
+                        "sample_disagree": str(code_key) in sample_disagree_codes,
                     })
                 _append_advice_history(hist_records)
             except Exception:
                 pass
+            timing["total"] = round(time.time() - t_worker_start, 2)
             if advice:
                 _write_ai_signals({
                     "generated_at": now_str,
@@ -7237,6 +7586,9 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                     "review_prompt_version": AI_REVIEW_PROMPT_VERSION,
                     "model": AI_MODEL_NAME,
                     "two_stage": bool(two_stage_used),
+                    "consistency_check": bool(consistency_used),
+                    "sample_disagreements": sample_disagree_codes,
+                    "timing": timing,
                     "error": "",
                     "last_error": "",
                     "last_error_at": "",
@@ -8042,6 +8394,57 @@ def _stock_extra_preview(code: str, name: str = "") -> list[str]:
     return lines
 
 
+def _render_ai_usage_stats() -> None:
+    """AI分析页：今日 DeepSeek 调用次数 / token 用量 / 预估费用 / 平均耗时。"""
+    try:
+        summary = _ai_usage_summary()
+    except Exception:
+        return
+    cfg = _ai_sampling_config()
+    with st.container(border=True):
+        st.subheader("DeepSeek 调用与成本统计（今日）")
+        cols = st.columns(4)
+        limit = int(cfg.get("daily_call_limit") or 0)
+        cols[0].metric(
+            "调用次数",
+            f"{summary['calls']}" + (f" / {limit}" if limit > 0 else " / 不限"),
+        )
+        cols[1].metric("输入 tokens", f"{summary['prompt_tokens']:,}")
+        cols[2].metric("输出 tokens", f"{summary['completion_tokens']:,}")
+        budget = float(cfg.get("daily_budget") or 0)
+        cost = float(summary["cost_cny"])
+        cols[3].metric(
+            "预估费用",
+            f"¥{cost:.2f}" + (f" / ¥{budget:.2f}" if budget > 0 else ""),
+        )
+        avg = summary.get("avg_elapsed")
+        avg_txt = f"{avg:.1f}s" if avg is not None else "--"
+        st.caption(
+            f"平均耗时：{avg_txt}　·　"
+            f"单价：输入 ¥{cfg['price_input_per_m']:.2f}/百万 tokens，"
+            f"输出 ¥{cfg['price_output_per_m']:.2f}/百万 tokens　·　"
+            f"Temperature：手动 {cfg['manual_temperature']:.2f} / "
+            f"AI建议 {cfg['advice_temperature']:.2f}　·　"
+            f"二次采样一致性：{'开启' if cfg['consistency_check'] else '关闭'}"
+        )
+        recent = summary.get("recent") or []
+        if recent:
+            with st.expander(f"最近调用记录（{len(recent)} 条）", expanded=False):
+                rows = []
+                for r in reversed(recent):
+                    rows.append({
+                        "时间": r.get("datetime") or "",
+                        "用途": r.get("purpose") or "",
+                        "模型": r.get("model") or "",
+                        "输入tokens": r.get("prompt_tokens"),
+                        "输出tokens": r.get("completion_tokens"),
+                        "预估费用¥": f"{float(r.get('cost_cny') or 0):.4f}",
+                        "耗时s": r.get("elapsed"),
+                        "temperature": r.get("temperature"),
+                    })
+                st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
+
+
 def _render_latest_ai_advice(name_map: dict) -> None:
     """展示最近一次 AI建议的结构化字段表格。"""
     try:
@@ -8231,6 +8634,24 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             meta.append(f"模型 {signals.get('model')}")
         if signals.get("two_stage") is not None:
             meta.append("两阶段风控审校" if signals.get("two_stage") else "单阶段")
+        if signals.get("consistency_check") is not None:
+            meta.append(
+                "二次采样一致性"
+                if signals.get("consistency_check") else "未做一致性采样"
+            )
+        timing_sig = signals.get("timing") or {}
+        if timing_sig:
+            tparts = []
+            if timing_sig.get("generate") is not None:
+                tparts.append(f"生成 {timing_sig['generate']}s")
+            if timing_sig.get("consistency") is not None:
+                tparts.append(f"一致性 {timing_sig['consistency']}s")
+            if timing_sig.get("review") is not None:
+                tparts.append(f"风控复核 {timing_sig['review']}s")
+            if timing_sig.get("total") is not None:
+                tparts.append(f"总 {timing_sig['total']}s")
+            if tparts:
+                meta.append("耗时：" + " / ".join(tparts))
         if meta:
             cap += " · " + " · ".join(meta)
         if source_note:
@@ -8416,10 +8837,13 @@ def page_ai() -> None:
             except Exception as exc:
                 st.error(f"保存失败：{exc}")
 
+    _render_ai_usage_stats()
+
     with st.container(border=True):
         st.subheader("AI建议策略设置")
         saved_interval, saved_conf = _ai_settings()
         cur_exec_cfg = _ai_exec_config()
+        cur_sampling_cfg = _ai_sampling_config()
         c1, c2 = st.columns(2)
         interval_val = c1.number_input(
             "请求间隔（分钟）", min_value=5, max_value=240,
@@ -8558,6 +8982,43 @@ def page_ai() -> None:
                 value=float(cur_exec_cfg["min_risk_reward"]),
                 step=0.1, key="ai_min_rr_input",
             )
+            st.markdown("**采样与成本控制**")
+            d1, d2 = st.columns(2)
+            manual_temp_val = d1.number_input(
+                "手动分析 Temperature", min_value=0.0, max_value=1.5,
+                value=float(cur_sampling_cfg["manual_temperature"]),
+                step=0.05, format="%.2f", key="ai_manual_temp_input",
+            )
+            advice_temp_val = d2.number_input(
+                "AI建议 Temperature", min_value=0.0, max_value=1.5,
+                value=float(cur_sampling_cfg["advice_temperature"]),
+                step=0.05, format="%.2f", key="ai_advice_temp_input",
+            )
+            consistency_val = d1.checkbox(
+                "买/卖建议二次独立采样一致性检查（分歧降级为持有/观望）",
+                value=bool(cur_sampling_cfg["consistency_check"]),
+                key="ai_consistency_input",
+            )
+            daily_limit_val = d2.number_input(
+                "每日调用上限（次，0=不限）", min_value=0, max_value=100000,
+                value=int(cur_sampling_cfg["daily_call_limit"]),
+                step=10, key="ai_daily_limit_input",
+            )
+            daily_budget_val = d1.number_input(
+                "每日预算上限（元，0=不限）", min_value=0.0, max_value=100000.0,
+                value=float(cur_sampling_cfg["daily_budget"]),
+                step=1.0, key="ai_daily_budget_input",
+            )
+            price_in_val = d1.number_input(
+                "输入单价（元/百万tokens）", min_value=0.0, max_value=10000.0,
+                value=float(cur_sampling_cfg["price_input_per_m"]),
+                step=0.1, key="ai_price_in_input",
+            )
+            price_out_val = d2.number_input(
+                "输出单价（元/百万tokens）", min_value=0.0, max_value=10000.0,
+                value=float(cur_sampling_cfg["price_output_per_m"]),
+                step=0.1, key="ai_price_out_input",
+            )
         if st.button("保存 AI建议策略设置", key="save_ai_strategy_cfg"):
             try:
                 save_ai_config({
@@ -8587,6 +9048,13 @@ def page_ai() -> None:
                     "ai_loss_cooldown_min": int(loss_cool_val),
                     "ai_loss_size_factor_pct": float(loss_size_val),
                     "ai_min_risk_reward": float(min_rr_val),
+                    "ai_manual_temperature": float(manual_temp_val),
+                    "ai_advice_temperature": float(advice_temp_val),
+                    "ai_consistency_check": bool(consistency_val),
+                    "ai_daily_call_limit": int(daily_limit_val),
+                    "ai_daily_budget": float(daily_budget_val),
+                    "ai_price_input_per_m": float(price_in_val),
+                    "ai_price_output_per_m": float(price_out_val),
                 })
                 st.success(
                     f"已保存：每 {int(interval_val)} 分钟请求一次，"
@@ -8796,6 +9264,8 @@ def page_ai() -> None:
                 "error": "",
                 "selected": selected,
                 "pid": os.getpid(),
+                "started_ts": time.time(),
+                "stage": "初始化",
                 "started_at": now_str,
                 "finished_at": "",
             })
@@ -9256,7 +9726,14 @@ def page_help() -> None:
 - 记录版本字段：`prompt_version`、`model`、`two_stage`，用于对比不同提示词/模型/是否两阶段的效果。
 - 未来交易日不足的样本自动跳过；样本量小时统计仅供参考。
 
-### 六、在 AI分析页哪里看
+### 六、Temperature / 二次采样一致性 / 成本与进度
+- **Temperature**：手动分析默认 0.5，AI建议默认 0.2（可在「执行端风控与仓位参数（高级）→ 采样与成本控制」调整）。
+- **二次独立采样一致性**：AI建议对买/卖建议（含阈值附近临界置信度）再独立采样一次：两次方向一致 → 置信度取均值并合并风险标签/依据；不一致 → 降级为持有/观望、置信度不高于0.5，并标注「多次采样分歧」。
+- **成本统计**：每次 DeepSeek 调用记录用途、模型、输入/输出 tokens、耗时与预估费用（按配置单价计算）；AI分析页显示今日调用次数/输入输出 tokens/预估费用/平均耗时及最近调用记录；可设置每日调用上限与预算，超限时暂停调用并报错。
+- **耗时显示**：手动分析结果与最近一次 AI建议下方显示生成耗时、一致性采样耗时、风控复核耗时与总耗时。
+- **分析阶段进度**：手动 AI分析进行中实时显示当前阶段（准备行情数据 → 构建大盘/个股素材 → 抓取资讯 → 生成分析阶段1 → 第二阶段复核）与已用时。
+
+### 七、在 AI分析页哪里看
 - **最近一次 AI建议**：结构化表格（方向/置信度/周期/支撑/压力/止损/风险标记/依据/理由）及生成时间、版本、参考资讯条数。
 - **分析素材预览**：勾选后展开查看所选股票的周线趋势、关键价位/ATR/缺口、行业与概念排名、龙虎榜机构席位、业绩预告/股东户数/解禁。
 - **AI建议命中率统计**：总体及分维度表格。
