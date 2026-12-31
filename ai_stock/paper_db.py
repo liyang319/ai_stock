@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS orders (
     stamp_tax REAL NOT NULL DEFAULT 0,
     transfer_fee REAL NOT NULL DEFAULT 0,
     fee REAL NOT NULL DEFAULT 0,
+    realized_pnl REAL NOT NULL DEFAULT 0,
     signal_time TEXT,
     trade_date TEXT NOT NULL,
     created_at TEXT,
@@ -143,6 +144,9 @@ def _open():
         col_name = col_def.split()[0]
         if col_name not in pos_cols:
             conn.execute(f"ALTER TABLE positions ADD COLUMN {col_def}")
+    order_cols = [r[1] for r in conn.execute("PRAGMA table_info(orders)")]
+    if "realized_pnl" not in order_cols:
+        conn.execute("ALTER TABLE orders ADD COLUMN realized_pnl REAL DEFAULT 0")
     cols = [r[1] for r in conn.execute("PRAGMA table_info(accounts)")]
     if "initial_asset" not in cols:
         conn.execute("ALTER TABLE accounts ADD COLUMN initial_asset REAL DEFAULT 0")
@@ -365,6 +369,30 @@ def get_last_order(mode: str, strategy: str, code: str):
             (mode, strategy, str(code)),
         ).fetchone()
     return dict(row) if row else None
+
+
+def get_equity_history(mode: str, strategy: str) -> list[dict]:
+    """账户权益历史（按交易日升序），用于回撤/当日盈亏熔断。"""
+    with closing(_open()) as conn:
+        rows = conn.execute(
+            "SELECT trade_date, total_asset, cash, market_value FROM equity "
+            "WHERE mode=? AND strategy=? ORDER BY trade_date ASC, id ASC",
+            (mode, strategy),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_recent_sell_orders(mode: str, strategy: str, limit: int = 30) -> list[dict]:
+    """最近卖出订单（含已实现盈亏，按最新在前），用于连亏冷却判断。"""
+    with closing(_open()) as conn:
+        rows = conn.execute(
+            "SELECT code, stock, action, price, quantity, realized_pnl, signal_time, "
+            "trade_date, created_at FROM orders "
+            "WHERE mode=? AND strategy=? AND action='卖' "
+            "ORDER BY trade_date DESC, signal_time DESC, id DESC LIMIT ?",
+            (mode, strategy, int(limit)),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def count_orders(mode: str, strategy: str, trade_date: str | None = None) -> int:
@@ -647,10 +675,12 @@ def execute_signals(mode: str, entries: list[dict],
 
             conn.execute(
                 "INSERT INTO orders (mode, strategy, code, stock, action, price, quantity, "
-                "amount, commission, stamp_tax, transfer_fee, fee, signal_time, trade_date, "
-                "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "amount, commission, stamp_tax, transfer_fee, fee, realized_pnl, "
+                "signal_time, trade_date, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (mode, strategy, code, stock, action, price, qty, amount,
                  commission, stamp, transfer, commission + stamp + transfer,
+                 realized_delta if action == "卖" else 0.0,
                  entry.get("time", ""), trade_date, now),
             )
             conn.execute(

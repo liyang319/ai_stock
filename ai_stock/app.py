@@ -2126,9 +2126,29 @@ def run_enabled_strategies(snapshot: dict) -> None:
                 )
             except Exception:
                 ai_sentiment = None
+    spot_prices = {}
+    if not spot.empty and "最新价" in spot.columns:
+        for ck, pv in zip(
+            spot["代码"].astype(str),
+            pd.to_numeric(spot["最新价"], errors="coerce"),
+        ):
+            if pd.notna(pv) and pv > 0:
+                spot_prices[str(ck)] = float(pv)
+
     ai_today_count = 0
     ai_account = None
     ai_positions = {}
+    ai_equity = 0.0
+    ai_positions_value = 0.0
+    ai_held_codes = set()
+    ai_industry_value = {}
+    ai_industry_codes = {}
+    ai_concept_value = {}
+    ai_concept_codes = {}
+    ai_drawdown_pct = None
+    ai_daily_loss_pct = None
+    ai_consecutive_losses = 0
+    ai_last_loss_dt = None
     if ai_enabled:
         try:
             _today = dt.datetime.now().strftime("%Y-%m-%d")
@@ -2154,6 +2174,96 @@ def run_enabled_strategies(snapshot: dict) -> None:
             }
         except Exception:
             ai_positions = {}
+        try:
+            cash0 = float(ai_account.get("cash") or 0) if ai_account else 0.0
+            try:
+                settings_ai = paper_db.get_settings()
+            except Exception:
+                settings_ai = {}
+            ai_initial_asset = float(
+                (ai_account.get("initial_asset") if ai_account else None)
+                or settings_ai.get("initial_cash") or 0
+            )
+            for pcode, p in ai_positions.items():
+                try:
+                    qty_p = int(p.get("quantity") or 0)
+                except Exception:
+                    qty_p = 0
+                if qty_p <= 0:
+                    continue
+                ai_held_codes.add(str(pcode))
+                pp = spot_prices.get(str(pcode)) or float(
+                    p.get("last_price") or p.get("avg_cost") or 0
+                )
+                val = qty_p * pp
+                ai_positions_value += val
+                p_stock = str(p.get("stock") or names.get(str(pcode), str(pcode)))
+                ind_p = news_context.get_stock_industry(str(pcode), p_stock)
+                if ind_p and ind_p != "未知行业":
+                    ai_industry_value[ind_p] = (
+                        ai_industry_value.get(ind_p, 0.0) + val
+                    )
+                    ai_industry_codes.setdefault(ind_p, set()).add(str(pcode))
+                for cp in _ai_specific_concepts(str(pcode)):
+                    ai_concept_value[cp] = ai_concept_value.get(cp, 0.0) + val
+                    ai_concept_codes.setdefault(cp, set()).add(str(pcode))
+            ai_equity = cash0 + ai_positions_value
+            if ai_equity <= 0:
+                ai_equity = ai_initial_asset
+            try:
+                eq_hist = paper_db.get_equity_history(
+                    paper_db.MODE_LIVE, AI_STRATEGY_NAME
+                )
+            except Exception:
+                eq_hist = []
+            peak_vals = [ai_initial_asset, ai_equity]
+            for row in eq_hist:
+                try:
+                    peak_vals.append(float(row.get("total_asset") or 0))
+                except Exception:
+                    pass
+            peak_eq = max([v for v in peak_vals if v and v > 0], default=0.0)
+            if peak_eq > 0 and ai_equity > 0:
+                ai_drawdown_pct = max(
+                    (peak_eq - ai_equity) / peak_eq * 100, 0.0
+                )
+            today_s = dt.date.today().strftime("%Y-%m-%d")
+            prev_assets = []
+            for row in eq_hist:
+                d_s = str(row.get("trade_date") or "")
+                if d_s and d_s < today_s:
+                    try:
+                        prev_assets.append(float(row.get("total_asset") or 0))
+                    except Exception:
+                        pass
+            prev_equity = prev_assets[-1] if prev_assets else ai_initial_asset
+            if prev_equity and prev_equity > 0 and ai_equity > 0:
+                ai_daily_loss_pct = (ai_equity / prev_equity - 1) * 100
+            try:
+                sells = paper_db.get_recent_sell_orders(
+                    paper_db.MODE_LIVE, AI_STRATEGY_NAME, 30
+                )
+            except Exception:
+                sells = []
+            for srow in sells:
+                try:
+                    rp = float(srow.get("realized_pnl") or 0)
+                except Exception:
+                    rp = 0.0
+                if rp < 0:
+                    ai_consecutive_losses += 1
+                    if ai_last_loss_dt is None:
+                        try:
+                            ai_last_loss_dt = dt.datetime.strptime(
+                                str(srow.get("created_at") or ""),
+                                "%Y-%m-%d %H:%M:%S",
+                            )
+                        except Exception:
+                            ai_last_loss_dt = None
+                else:
+                    break
+        except Exception:
+            pass
 
     for strategy, signal_fn in STRATEGY_RUNNERS.items():
         if strategy not in enabled:
@@ -2182,6 +2292,9 @@ def run_enabled_strategies(snapshot: dict) -> None:
             ai_qty_override = None
             use_entry_qty = False
             ai_entry_risk = {}
+            entry_industry = ""
+            entry_concepts = []
+            entry_buy_value = 0.0
             if strategy == AI_STRATEGY_NAME and isinstance(ai_detail, dict):
                 code_name = names.get(code, code)
                 # 实时价（优先快照最新价，否则日K收盘）
@@ -2295,12 +2408,84 @@ def run_enabled_strategies(snapshot: dict) -> None:
                     if sc <= 35 or sc >= 75:
                         regime_scale = 0.5
 
-                # 9.4 / 10 单只最大仓位 + 动态仓位（置信度 × 波动率 × 情绪 × 风险）
+                # 9.4 / 10 / 账户级风控：回撤熔断、当日亏损、连亏冷却、风险收益比、总仓位/行业/概念集中度
                 if action == "买":
                     px = spot_px
                     if not px or px <= 0:
                         _log_ai_exec_note(code, code_name, action, "无有效价格")
                         continue
+
+                    # 账户回撤熔断
+                    max_dd = float(ai_cfg.get("max_drawdown_pct", 0) or 0)
+                    if (
+                        max_dd > 0
+                        and ai_drawdown_pct is not None
+                        and ai_drawdown_pct >= max_dd
+                    ):
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            f"账户回撤 {ai_drawdown_pct:.1f}% ≥ 熔断阈值 {max_dd:.1f}%，暂停开仓",
+                        )
+                        continue
+                    # 当日亏损熔断
+                    max_daily_loss = float(ai_cfg.get("max_daily_loss_pct", 0) or 0)
+                    if (
+                        max_daily_loss > 0
+                        and ai_daily_loss_pct is not None
+                        and ai_daily_loss_pct <= -max_daily_loss
+                    ):
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            f"当日亏损 {ai_daily_loss_pct:.1f}% 达到熔断阈值 "
+                            f"-{max_daily_loss:.1f}%，暂停开仓",
+                        )
+                        continue
+                    # 连亏冷却
+                    loss_scale = 1.0
+                    n_loss = int(ai_cfg.get("consecutive_loss_n", 0) or 0)
+                    if n_loss > 0 and ai_consecutive_losses >= n_loss:
+                        cool_loss = int(ai_cfg.get("loss_cooldown_min", 0) or 0)
+                        if cool_loss > 0 and ai_last_loss_dt is not None:
+                            elapsed_loss = (
+                                dt.datetime.now() - ai_last_loss_dt
+                            ).total_seconds()
+                            if elapsed_loss < cool_loss * 60:
+                                remain_loss = int(
+                                    (cool_loss * 60 - elapsed_loss) // 60
+                                ) + 1
+                                _log_ai_exec_note(
+                                    code, code_name, action,
+                                    f"连续亏损 {ai_consecutive_losses} 笔，"
+                                    f"冷却中（约剩余 {remain_loss} 分钟）",
+                                )
+                                continue
+                        loss_scale = float(
+                            ai_cfg.get("loss_size_factor", 0.5) or 0.5
+                        )
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            f"连续亏损 {ai_consecutive_losses} 笔，仓位 × {loss_scale:.1f}",
+                        )
+                    risk_scale = risk_scale * loss_scale
+
+                    # 风险收益比过滤
+                    min_rr = float(ai_cfg.get("min_risk_reward", 0) or 0)
+                    tp_val_rr = to_float(ai_detail.get("resistance"))
+                    if (
+                        min_rr > 0
+                        and stop_val is not None and stop_val > 0
+                        and stop_val < px
+                        and tp_val_rr is not None and tp_val_rr > px
+                    ):
+                        rr_val = (tp_val_rr - px) / (px - stop_val)
+                        if rr_val < min_rr:
+                            _log_ai_exec_note(
+                                code, code_name, action,
+                                f"风险收益比 {rr_val:.2f} < 最小要求 {min_rr:.2f}"
+                                f"（压力 {tp_val_rr:.2f}/止损 {stop_val:.2f}）",
+                            )
+                            continue
+
                     try:
                         settings_now = paper_db.get_settings()
                     except Exception:
@@ -2309,15 +2494,9 @@ def run_enabled_strategies(snapshot: dict) -> None:
                         float(ai_account.get("cash") or 0)
                         if ai_account else 0.0
                     )
-                    pos_val = 0.0
-                    for p in ai_positions.values():
-                        try:
-                            pos_val += float(p.get("quantity") or 0) * float(
-                                p.get("last_price") or p.get("avg_cost") or 0
-                            )
-                        except Exception:
-                            pass
-                    equity = cash_now + pos_val
+                    equity = ai_equity
+                    if equity <= 0:
+                        equity = cash_now + ai_positions_value
                     if equity <= 0:
                         equity = float(settings_now.get("initial_cash") or 0)
                     if equity <= 0:
@@ -2326,10 +2505,12 @@ def run_enabled_strategies(snapshot: dict) -> None:
                     cur_val = 0.0
                     if cur_pos:
                         try:
-                            cur_val = float(cur_pos.get("quantity") or 0) * float(
+                            cur_qty = float(cur_pos.get("quantity") or 0)
+                            cur_px = spot_prices.get(str(code)) or float(
                                 cur_pos.get("last_price")
                                 or cur_pos.get("avg_cost") or 0
                             )
+                            cur_val = cur_qty * cur_px
                         except Exception:
                             cur_val = 0.0
                     max_val = float(ai_cfg.get("max_position_pct", 0.25)) * equity
@@ -2339,7 +2520,72 @@ def run_enabled_strategies(snapshot: dict) -> None:
                             code, code_name, action,
                             "单股仓位已达上限或剩余空间不足100股",
                         )
-                        continue  # 单股仓位已达上限或空间不足100股
+                        continue
+
+                    # 行业/概念集中度（数量上限 + 市值占比上限）
+                    ind_name = ""
+                    try:
+                        ind_name = news_context.get_stock_industry(code, code_name)
+                    except Exception:
+                        ind_name = ""
+                    if not ind_name or ind_name == "未知行业":
+                        ind_name = ""
+                    cand_concepts = _ai_specific_concepts(code)
+                    is_new_pos = str(code) not in ai_held_codes
+                    max_ind_cnt = int(ai_cfg.get("max_industry_count", 0) or 0)
+                    if ind_name and max_ind_cnt > 0 and is_new_pos:
+                        if len(ai_industry_codes.get(ind_name, set())) >= max_ind_cnt:
+                            _log_ai_exec_note(
+                                code, code_name, action,
+                                f"行业[{ind_name}]持仓数量已达上限 {max_ind_cnt} 只",
+                            )
+                            continue
+                    max_con_cnt = int(ai_cfg.get("max_concept_count", 0) or 0)
+                    if max_con_cnt > 0 and is_new_pos:
+                        hit_concept = None
+                        for cname in cand_concepts:
+                            if len(ai_concept_codes.get(cname, set())) >= max_con_cnt:
+                                hit_concept = cname
+                                break
+                        if hit_concept:
+                            _log_ai_exec_note(
+                                code, code_name, action,
+                                f"概念[{hit_concept}]持仓数量已达上限 {max_con_cnt} 只",
+                            )
+                            continue
+                    total_cap_pct = float(
+                        ai_cfg.get("max_total_position_pct", 1.0) or 1.0
+                    )
+                    total_room = max(
+                        0.0, total_cap_pct * equity - ai_positions_value
+                    )
+                    ind_room = float("inf")
+                    ind_cap_pct = float(ai_cfg.get("max_industry_pct", 0) or 0)
+                    if ind_name and ind_cap_pct > 0:
+                        ind_room = max(
+                            0.0,
+                            ind_cap_pct * equity
+                            - ai_industry_value.get(ind_name, 0.0),
+                        )
+                    con_room = float("inf")
+                    con_cap_pct = float(ai_cfg.get("max_concept_pct", 0) or 0)
+                    if cand_concepts and con_cap_pct > 0:
+                        con_room = min(
+                            max(
+                                0.0,
+                                con_cap_pct * equity
+                                - ai_concept_value.get(c, 0.0),
+                            )
+                            for c in cand_concepts
+                        )
+                    alloc_room = min(room, total_room, ind_room, con_room)
+                    if alloc_room < px * 100:
+                        _log_ai_exec_note(
+                            code, code_name, action,
+                            "受单股/总仓位/行业/概念上限约束，剩余可用空间不足100股",
+                        )
+                        continue
+
                     if ai_cfg.get("dynamic_sizing"):
                         conf = float(ai_detail.get("confidence") or 0)
                         if ai_conf_threshold < 1:
@@ -2372,11 +2618,11 @@ def run_enabled_strategies(snapshot: dict) -> None:
                             cash_now * 0.98 if cash_now > 0
                             else target_pct * equity
                         )
-                        target_amt = min(target_pct * equity, room, cash_cap)
+                        target_amt = min(target_pct * equity, alloc_room, cash_cap)
                         qty = int(target_amt / px / 100) * 100
                     else:
                         qty = int(settings_now.get("buy_qty") or 500) // 100 * 100
-                        qty = min(qty, int(room / px / 100) * 100)
+                        qty = min(qty, int(alloc_room / px / 100) * 100)
                         if cash_now > 0:
                             qty = min(qty, int(cash_now * 0.98 / px / 100) * 100)
                         if risk_scale < 1:
@@ -2389,6 +2635,9 @@ def run_enabled_strategies(snapshot: dict) -> None:
                         continue
                     ai_qty_override = qty
                     use_entry_qty = True
+                    entry_industry = ind_name
+                    entry_concepts = cand_concepts
+                    entry_buy_value = float(px) * int(qty)
                     # 止损/止盈/周期等风控字段（供持仓自动风控使用）
                     tp_val = to_float(ai_detail.get("resistance"))
                     if stop_val is not None and stop_val > 0 and stop_val < px:
@@ -2440,6 +2689,22 @@ def run_enabled_strategies(snapshot: dict) -> None:
                         entry["risk_flags"] = ai_detail.get("risk_flags") or []
                     entry.update(ai_entry_risk)
                     ai_today_count += 1
+                    if action == "买" and use_entry_qty and ai_qty_override:
+                        buy_val = entry_buy_value or float(price) * int(ai_qty_override)
+                        ai_positions_value += buy_val
+                        if entry_industry:
+                            ai_industry_value[entry_industry] = (
+                                ai_industry_value.get(entry_industry, 0.0) + buy_val
+                            )
+                            ai_industry_codes.setdefault(
+                                entry_industry, set()
+                            ).add(str(code))
+                        for cname in entry_concepts:
+                            ai_concept_value[cname] = (
+                                ai_concept_value.get(cname, 0.0) + buy_val
+                            )
+                            ai_concept_codes.setdefault(cname, set()).add(str(code))
+                        ai_held_codes.add(str(code))
                     if ai_account is not None and use_entry_qty and ai_qty_override:
                         try:
                             ai_account = dict(ai_account)
@@ -3391,12 +3656,12 @@ def render_quant_strategy_box() -> None:
             on_change=_toggle_all_strategies,
         )
         per_row = 4
+        row_widths = []
+        for _ in range(per_row):
+            row_widths += [2.2, 0.55]
         for start in range(0, len(QUANT_STRATEGIES), per_row):
             names = QUANT_STRATEGIES[start:start + per_row]
-            widths = []
-            for _ in names:
-                widths += [2.2, 0.55]
-            cols = st.columns(widths, vertical_alignment="center")
+            cols = st.columns(row_widths, vertical_alignment="center")
             for j, name in enumerate(names):
                 idx = start + j
                 cols[j * 2].checkbox(
@@ -5757,6 +6022,18 @@ def _ai_exec_config() -> dict:
         "take_profit_pct": _f("ai_take_profit_pct", 50.0, 10.0, 100.0) / 100.0,
         "time_stop": _b("ai_time_stop", True),
         "signal_max_age_min": int(_f("ai_signal_max_age_min", 0, 0, 480)),
+        # 账户级风控
+        "max_total_position_pct": _f("ai_max_total_position_pct", 80.0, 10.0, 100.0) / 100.0,
+        "max_industry_pct": _f("ai_max_industry_pct", 30.0, 5.0, 100.0) / 100.0,
+        "max_industry_count": int(_f("ai_max_industry_count", 3, 1, 50)),
+        "max_concept_pct": _f("ai_max_concept_pct", 40.0, 5.0, 100.0) / 100.0,
+        "max_concept_count": int(_f("ai_max_concept_count", 4, 1, 50)),
+        "max_drawdown_pct": _f("ai_max_drawdown_pct", 10.0, 0.0, 100.0),
+        "max_daily_loss_pct": _f("ai_max_daily_loss_pct", 5.0, 0.0, 100.0),
+        "consecutive_loss_n": int(_f("ai_consecutive_loss_n", 3, 0, 20)),
+        "loss_cooldown_min": int(_f("ai_loss_cooldown_min", 120, 0, 1440)),
+        "loss_size_factor": _f("ai_loss_size_factor_pct", 50.0, 10.0, 100.0) / 100.0,
+        "min_risk_reward": _f("ai_min_risk_reward", 1.5, 0.0, 10.0),
     }
 
 
@@ -5818,6 +6095,32 @@ def _log_ai_exec_note(code: str, stock: str, action: str, message: str,
         add_log(f"AI建议[{code} {stock}] {action}：{message}", "info")
     except Exception:
         pass
+
+
+_AI_BROAD_CONCEPTS = {
+    "融资融券", "深股通", "沪股通", "富时罗素", "MSCI中国", "标准普尔",
+    "QFII重仓", "基金重仓", "保险重仓", "社保重仓", "机构重仓",
+    "预盈预增", "业绩预降", "次新股", "国企改革", "央企改革",
+    "一带一路", "长江三角", "粤港澳", "雄安新区", "创投",
+    "参股银行", "参股券商", "参股保险", "转债标的", "股权转让",
+}
+
+
+def _ai_specific_concepts(code: str, limit: int = 2) -> list[str]:
+    """取个股的概念板块，过滤宽泛/资金属性概念，用于概念集中度风控。"""
+    try:
+        concepts = news_context.get_stock_concepts(code, limit=12)
+    except Exception:
+        return []
+    out = []
+    for c in concepts or []:
+        cs = str(c).strip()
+        if not cs or cs in _AI_BROAD_CONCEPTS:
+            continue
+        out.append(cs)
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _read_ai_signals() -> dict:
@@ -6214,26 +6517,59 @@ def _start_ai_advice_job(codes: list[str], snapshot: dict, ctx=None,
                 _append_advice_history(hist_records)
             except Exception:
                 pass
-            _write_ai_signals({
-                "generated_at": now_str,
-                "generated_ts": time.time(),
-                "date": date_str,
-                "advice": advice,
-                "references": references,
-                "prompt_version": AI_PROMPT_VERSION,
-                "review_prompt_version": AI_REVIEW_PROMPT_VERSION,
-                "model": AI_MODEL_NAME,
-                "two_stage": bool(two_stage_used),
-                "error": "" if advice else "解析失败或无有效建议",
-            })
+            if advice:
+                _write_ai_signals({
+                    "generated_at": now_str,
+                    "generated_ts": time.time(),
+                    "date": date_str,
+                    "advice": advice,
+                    "references": references,
+                    "prompt_version": AI_PROMPT_VERSION,
+                    "review_prompt_version": AI_REVIEW_PROMPT_VERSION,
+                    "model": AI_MODEL_NAME,
+                    "two_stage": bool(two_stage_used),
+                    "error": "",
+                    "last_error": "",
+                    "last_error_at": "",
+                    "retry_after_ts": 0,
+                })
+            else:
+                old = _read_ai_signals()
+                old_advice = old.get("advice") if isinstance(old, dict) else {}
+                if isinstance(old_advice, dict) and old_advice:
+                    payload = dict(old)
+                else:
+                    payload = {
+                        "generated_at": now_str,
+                        "generated_ts": time.time(),
+                        "date": date_str,
+                        "advice": {},
+                        "references": references,
+                    }
+                err_msg = "解析失败或无有效建议"
+                payload["error"] = err_msg
+                payload["last_error"] = err_msg
+                payload["last_error_at"] = now_str
+                payload["retry_after_ts"] = time.time() + 300
+                _write_ai_signals(payload)
         except Exception as exc:
-            _write_ai_signals({
-                "generated_at": now_str,
-                "generated_ts": time.time(),
-                "date": date_str,
-                "advice": {},
-                "error": str(exc),
-            })
+            old = _read_ai_signals()
+            old_advice = old.get("advice") if isinstance(old, dict) else {}
+            if isinstance(old_advice, dict) and old_advice:
+                payload = dict(old)
+            else:
+                payload = {
+                    "generated_at": now_str,
+                    "generated_ts": time.time(),
+                    "date": date_str,
+                    "advice": {},
+                    "references": [],
+                }
+            payload["error"] = str(exc)
+            payload["last_error"] = str(exc)
+            payload["last_error_at"] = now_str
+            payload["retry_after_ts"] = time.time() + 300
+            _write_ai_signals(payload)
         finally:
             try:
                 if lock.exists():
@@ -6670,6 +7006,12 @@ def _maybe_request_ai_advice(watch_snapshot: dict, idx_snapshot: dict) -> None:
         pass
     signals = _read_ai_signals()
     try:
+        retry_after = float(signals.get("retry_after_ts") or 0)
+    except Exception:
+        retry_after = 0.0
+    if retry_after and time.time() < retry_after:
+        return
+    try:
         last_ts = float(signals.get("generated_ts") or 0)
     except Exception:
         last_ts = 0.0
@@ -6918,7 +7260,60 @@ def _render_latest_ai_advice(name_map: dict) -> None:
     except Exception:
         signals = {}
     advice = signals.get("advice") if isinstance(signals, dict) else None
+    source_note = ""
+    # ai_signals.json 缺失/为空时，尝试从历史记录恢复最近一次有效建议
     if not isinstance(advice, dict) or not advice:
+        try:
+            hist = _load_advice_history()
+        except Exception:
+            hist = []
+        if hist:
+            latest_dt = str(
+                hist[-1].get("datetime") or hist[-1].get("date") or ""
+            )
+            if latest_dt:
+                rebuilt = {}
+                for rec in reversed(hist):
+                    rdt = str(rec.get("datetime") or rec.get("date") or "")
+                    if rdt != latest_dt:
+                        break
+                    code = str(rec.get("code") or "")
+                    if not code:
+                        continue
+                    rebuilt[code] = {
+                        "action": rec.get("action"),
+                        "confidence": rec.get("confidence"),
+                        "horizon": rec.get("horizon"),
+                        "support": rec.get("support"),
+                        "resistance": rec.get("resistance"),
+                        "stop_loss": rec.get("stop_loss"),
+                        "risk_flags": rec.get("risk_flags") or [],
+                        "evidence": rec.get("evidence") or [],
+                        "reason": rec.get("reason") or "",
+                    }
+                if rebuilt:
+                    advice = rebuilt
+                    source_note = (
+                        f"（ai_signals.json 缺失/为空，已从历史记录恢复 {latest_dt} 的建议）"
+                    )
+                    if not signals:
+                        signals = {"generated_at": latest_dt}
+    if not isinstance(advice, dict) or not advice:
+        with st.container(border=True):
+            st.subheader("最近一次 AI建议")
+            err = (
+                signals.get("last_error") or signals.get("error")
+                if isinstance(signals, dict) else ""
+            )
+            if err:
+                st.warning(f"最近一次 AI建议生成失败：{err}")
+                if signals.get("last_error_at"):
+                    st.caption(f"失败时间：{signals.get('last_error_at')}")
+            else:
+                st.info(
+                    "暂无 AI建议记录：AI建议仅在交易时段、开启模拟交易并勾选"
+                    "「AI建议」策略时按间隔/事件触发；当前尚未生成或 ai_signals.json 不存在。"
+                )
         return
 
     def _fmt_price(v):
@@ -6975,6 +7370,11 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             "</tr>"
         )
     if not body_rows:
+        with st.container(border=True):
+            st.subheader("最近一次 AI建议")
+            st.warning("最近一次 AI建议内容为空或格式无法解析，暂无有效建议数据。")
+            if isinstance(signals, dict) and signals.get("error"):
+                st.caption(f"错误信息：{signals.get('error')}")
         return
 
     table_html = (
@@ -7014,7 +7414,11 @@ def _render_latest_ai_advice(name_map: dict) -> None:
             meta.append("两阶段风控审校" if signals.get("two_stage") else "单阶段")
         if meta:
             cap += " · " + " · ".join(meta)
-        if signals.get("error"):
+        if source_note:
+            cap += " " + source_note
+        if signals.get("last_error"):
+            cap += f" · 上次生成失败：{signals.get('last_error')}"
+        elif signals.get("error"):
             cap += f" · 提示：{signals.get('error')}"
         st.caption(cap)
         st.markdown(table_html, unsafe_allow_html=True)
@@ -7275,6 +7679,63 @@ def page_ai() -> None:
                 value=int(cur_exec_cfg["signal_max_age_min"]),
                 step=10, key="ai_signal_age_input",
             )
+            st.markdown("**账户级风控**")
+            b1, b2, b3 = st.columns(3)
+            max_total_pos_val = b1.number_input(
+                "总仓位上限（%）", min_value=10.0, max_value=100.0,
+                value=float(round(cur_exec_cfg["max_total_position_pct"] * 100)),
+                step=5.0, key="ai_max_total_pos_input",
+            )
+            max_ind_pct_val = b1.number_input(
+                "单行业仓位上限（%）", min_value=5.0, max_value=100.0,
+                value=float(round(cur_exec_cfg["max_industry_pct"] * 100)),
+                step=5.0, key="ai_max_ind_pct_input",
+            )
+            max_ind_cnt_val = b1.number_input(
+                "单行业最多持股数", min_value=1, max_value=50,
+                value=int(cur_exec_cfg["max_industry_count"]),
+                step=1, key="ai_max_ind_cnt_input",
+            )
+            max_con_pct_val = b2.number_input(
+                "单概念仓位上限（%）", min_value=5.0, max_value=100.0,
+                value=float(round(cur_exec_cfg["max_concept_pct"] * 100)),
+                step=5.0, key="ai_max_con_pct_input",
+            )
+            max_con_cnt_val = b2.number_input(
+                "单概念最多持股数", min_value=1, max_value=50,
+                value=int(cur_exec_cfg["max_concept_count"]),
+                step=1, key="ai_max_con_cnt_input",
+            )
+            max_dd_val = b2.number_input(
+                "账户回撤熔断（%，0=关闭）", min_value=0.0, max_value=100.0,
+                value=float(cur_exec_cfg["max_drawdown_pct"]),
+                step=1.0, key="ai_max_dd_input",
+            )
+            max_daily_loss_val = b3.number_input(
+                "当日亏损熔断（%，0=关闭）", min_value=0.0, max_value=100.0,
+                value=float(cur_exec_cfg["max_daily_loss_pct"]),
+                step=1.0, key="ai_max_daily_loss_input",
+            )
+            consec_loss_n_val = b3.number_input(
+                "连亏熔断笔数（0=关闭）", min_value=0, max_value=20,
+                value=int(cur_exec_cfg["consecutive_loss_n"]),
+                step=1, key="ai_consec_loss_n_input",
+            )
+            loss_cool_val = b3.number_input(
+                "连亏冷却（分钟）", min_value=0, max_value=1440,
+                value=int(cur_exec_cfg["loss_cooldown_min"]),
+                step=30, key="ai_loss_cool_input",
+            )
+            loss_size_val = b3.number_input(
+                "冷却后仓位比例（%）", min_value=10.0, max_value=100.0,
+                value=float(round(cur_exec_cfg["loss_size_factor"] * 100)),
+                step=10.0, key="ai_loss_size_input",
+            )
+            min_rr_val = b3.number_input(
+                "最小风险收益比（0=关闭）", min_value=0.0, max_value=10.0,
+                value=float(cur_exec_cfg["min_risk_reward"]),
+                step=0.1, key="ai_min_rr_input",
+            )
         if st.button("保存 AI建议策略设置", key="save_ai_strategy_cfg"):
             try:
                 save_ai_config({
@@ -7293,6 +7754,17 @@ def page_ai() -> None:
                     "ai_price_drift_pct": float(price_drift_val),
                     "ai_take_profit_pct": float(take_profit_val),
                     "ai_signal_max_age_min": int(signal_age_val),
+                    "ai_max_total_position_pct": float(max_total_pos_val),
+                    "ai_max_industry_pct": float(max_ind_pct_val),
+                    "ai_max_industry_count": int(max_ind_cnt_val),
+                    "ai_max_concept_pct": float(max_con_pct_val),
+                    "ai_max_concept_count": int(max_con_cnt_val),
+                    "ai_max_drawdown_pct": float(max_dd_val),
+                    "ai_max_daily_loss_pct": float(max_daily_loss_val),
+                    "ai_consecutive_loss_n": int(consec_loss_n_val),
+                    "ai_loss_cooldown_min": int(loss_cool_val),
+                    "ai_loss_size_factor_pct": float(loss_size_val),
+                    "ai_min_risk_reward": float(min_rr_val),
                 })
                 st.success(
                     f"已保存：每 {int(interval_val)} 分钟请求一次，"
@@ -7307,7 +7779,8 @@ def page_ai() -> None:
             "「AI建议」策略仅在交易时段、开启模拟交易且勾选该策略时，按上述间隔（默认60分钟）"
             "请求 DeepSeek；勾选资讯时若出现新的重大公告/关键快讯会立即触发一次（10分钟冷却）；"
             "置信度低于阈值的买/卖建议不触发交易；执行端含情绪极端过滤、反向信号冷却、"
-            "每日最大交易次数、单股最大仓位与按置信度/波动率动态仓位；回放账本跳过该策略。"
+            "每日最大交易次数、单股最大仓位、动态仓位，以及账户级风控：总仓位上限、行业/概念集中度、"
+            "回撤/当日亏损熔断、连亏冷却、风险收益比过滤；回放账本跳过该策略。"
         )
 
     try:
@@ -7822,6 +8295,7 @@ def page_help() -> None:
 - 止损/止盈/时间止损：AI建议买入成交后记录建议的止损价/压力位/周期；盘中跌破止损价自动卖出全部可用，达到压力位按比例（默认50%）部分止盈并上移止损保本，超过 horizon 周期到期平仓（可关闭）。
 - 过期与漂移校验：建议生成时记录参考价，执行时现价偏离参考价超过阈值（默认3%）、或买入建议已跌破止损/失效价则跳过；建议有效期默认2×请求间隔（至少60分钟）。
 - risk_flags 执行端硬约束：高等级风险（ST/退市、立案处罚、停牌、业绩预亏/下修）禁止买入，其他风险（减持/解禁、连续涨停高位/炸板、流动性不足、重大事件不确定、高波动、数据缺失）买入仓位减半。
+- 账户级风控（默认）：总仓位上限80%；单行业仓位≤30%且最多3只；单概念仓位≤40%且最多4只（过滤宽泛概念）；账户自权益峰值回撤≥10%暂停开仓；当日亏损≥5%暂停开仓；连续亏损≥3笔冷却120分钟，冷却后仓位×50%；风险收益比 (压力−现价)/(现价−止损) < 1.5 放弃买入。均可在高级参数调整或设0关闭。
 - 回放账本跳过 AI建议；实时账本仍遵循涨停无法买入、跌停无法卖出、T+1。
 - 展示：AI建议持仓表新增「止损价/止盈价/建议周期/距止损%」列；AI分析页显示「AI风控触发记录」和「AI风控执行统计」；系统日志记录 AI 建议被拦截原因（同一原因5分钟内节流）。
 """
@@ -7940,6 +8414,12 @@ def page_help() -> None:
 - **止损/失效价自动执行**（默认开启）：买入成交后把建议的 `stop_loss`（缺失时用 `support`）写入持仓；盘中最新价 ≤ 止损价 → 自动卖出全部可用股数；若达到 `resistance` 压力位 → 按止盈比例（默认50%）部分止盈，并把止损上移到成本价保本；超过 `horizon`（T+1/T+3/T+5）仍持有 → 到期时间止损（可关闭）。
 - **过期与价格漂移校验**（默认开启）：建议生成时记录参考价；执行时若现价相对参考价偏离超过阈值（默认3%）或买入建议已跌破止损/失效价 → 跳过该信号；建议有效期默认为 2×请求间隔（至少60分钟，可配置）。
 - **risk_flags 执行端硬约束**（默认开启）：命中 ST/退市、立案/处罚、停牌、业绩预亏/下修等 → 禁止买入；大额减持/解禁、连续涨停高位/炸板、流动性不足、重大事件不确定、高波动、数据缺失等 → 买入仓位减半（可关闭）。
+- **账户级风控**（默认开启，阈值可在高级参数调整，0可关闭）：
+  - 总仓位上限 80%：持仓总市值+新买入不得超过账户权益的80%；
+  - 行业集中度：单一行业持仓市值 ≤ 30% 且最多持有 3 只；概念集中度：单一具体概念（过滤宽泛概念）≤ 40% 且最多 4 只；
+  - 回撤熔断：当前权益较历史峰值回撤 ≥ 10% 暂停买入；当日亏损 ≥ 5% 暂停买入（卖出/风控减仓不受限）；
+  - 连亏冷却：最近连续 3 笔卖出为亏损时，冷却 120 分钟内暂停买入；冷却结束后恢复交易但买入仓位 × 50%，直到出现盈利卖出重置连亏计数；
+  - 风险收益比过滤：(压力位 − 现价) ÷ (现价 − 止损价) < 1.5 时放弃买入（止损/压力缺失时不做该过滤）。
 - 交易规则仍遵循：A股 T+1、涨停无法买入/跌停无法卖出、同一策略+股票+方向+交易日只成交一次、交易费用与滑点。
 - 手动 AI分析仅生成报告，不直接下单。
 
