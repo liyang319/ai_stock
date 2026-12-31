@@ -1858,9 +1858,28 @@ def collect_index_snapshot() -> dict:
             # 汇总接口的净买额单位为亿元，统一换算为元
             north_net = float(north["成交净买额"].fillna(0).sum()) * 1e8
             south_net = float(south["成交净买额"].fillna(0).sum()) * 1e8
+
+            def _sum_col(df_part, col):
+                if df_part.empty or col not in df_part.columns:
+                    return None
+                vals = pd.to_numeric(df_part[col], errors="coerce").fillna(0)
+                total = int(vals.sum())
+                return total
+
+            north_up = _sum_col(north, "上涨数")
+            north_flat = _sum_col(north, "持平数")
+            north_down = _sum_col(north, "下跌数")
+            north_total = sum(
+                x for x in (north_up, north_flat, north_down) if x is not None
+            )
+            if north_total <= 0:
+                north_up = north_flat = north_down = None
             hsgt = {
                 "north_net": north_net,
                 "north_disclosed": north_net != 0,
+                "north_up": north_up,
+                "north_flat": north_flat,
+                "north_down": north_down,
                 "south_net": south_net,
             }
     except Exception as exc:
@@ -3353,6 +3372,16 @@ def render_market_breadth(breadth: dict, market_amount, market_amount_sh,
             parts.append(
                 "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>北向资金 "
                 "<span style='color:#999'>净买入已停止实时披露（2024-08 起）</span></span>"
+            )
+        if hsgt.get("north_up") is not None or hsgt.get("north_down") is not None:
+            nu = hsgt.get("north_up") or 0
+            nf = hsgt.get("north_flat") or 0
+            nd = hsgt.get("north_down") or 0
+            parts.append(
+                "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>北向标的涨跌 "
+                f"<span style='color:{UP_COLOR};font-weight:600'>涨 {nu}</span> / "
+                f"<span style='color:{FLAT_COLOR}'>平 {nf}</span> / "
+                f"<span style='color:{DOWN_COLOR};font-weight:600'>跌 {nd}</span></span>"
             )
         parts.append(
             "<span style='color:#888;font-size:0.88rem;white-space:nowrap'>南向资金 "
@@ -6577,6 +6606,13 @@ def _market_ai_context(snapshot: dict) -> str:
     if hs:
         if hs.get("north_disclosed"):
             lines.append(f"北向资金净买额：{fmt_amount(hs['north_net'], signed=True)}")
+        else:
+            lines.append("北向资金净买额：未披露（2024-08 起停止实时披露）")
+        if hs.get("north_up") is not None or hs.get("north_down") is not None:
+            lines.append(
+                f"北向标的涨跌家数（沪股通+深股通）：上涨 {hs.get('north_up') or 0}，"
+                f"平盘 {hs.get('north_flat') or 0}，下跌 {hs.get('north_down') or 0}"
+            )
         lines.append(f"南向资金净买额：{fmt_amount(hs['south_net'], signed=True)}")
     sectors = snapshot.get("sector_rank", pd.DataFrame())
     if isinstance(sectors, pd.DataFrame) and not sectors.empty:
@@ -9482,7 +9518,7 @@ def page_help() -> None:
 
 **大盘资金**
 - 市场资金：同花顺个股资金流汇总之 流入 / 流出 / 净流入。
-- 资金流向：北向/南向净买额（东财沪深港通汇总；北向自 2024-08 起停止实时披露）；主力/超大单/大单/中单/小单净流入（东财大盘分级资金，偶有限流）。
+- 资金流向：北向净买额自 2024-08 起停止实时披露，界面标注「净买入已停止实时披露」，不再使用无效的历史/分时北向接口；替代展示**北向标的（沪股通+深股通）上涨/平盘/下跌家数**作为外资情绪代理，并保留仍披露的**南向资金净买额**；主力/超大单/大单/中单/小单净流入来自东财大盘分级资金（偶有限流）。
 - 主力净占比 = 主力净流入 ÷ 全市场成交额 × 100%。
 - 参考：占比 > 0 为净流入，|占比| > 5% 说明主力参与度较高（经验值）。
 - 反映：主力资金动向与参与度。
