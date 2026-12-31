@@ -495,33 +495,52 @@ def get_announcements(code: str, days: int = 7, limit: int = 8) -> list:
 
 
 _ANNOUNCEMENT_RISK_RULES = (
-    ("立案", "立案调查"),
-    ("行政处罚", "处罚"),
-    ("处罚", "处罚"),
-    ("减持", "减持"),
-    ("解禁", "限售解禁"),
-    ("预亏", "业绩预亏"),
-    ("首亏", "业绩预亏"),
-    ("下修", "业绩下修"),
-    ("退市", "ST/退市风险"),
-    ("风险警示", "ST/退市风险"),
-    ("ST", "ST/退市风险"),
-    ("问询", "监管问询"),
-    ("关注函", "监管问询"),
-    ("监管函", "监管问询"),
-    ("诉讼", "诉讼仲裁"),
-    ("仲裁", "诉讼仲裁"),
-    ("商誉减值", "商誉/资产减值"),
-    ("计提减值", "商誉/资产减值"),
-    ("减值准备", "商誉/资产减值"),
-    ("质押", "股东质押"),
-    ("冻结", "股份冻结"),
-    ("失信", "失信被执行"),
-    ("被执行", "失信被执行"),
-    ("停牌", "停牌"),
-    ("财务造假", "信息披露违规"),
-    ("虚假记载", "信息披露违规"),
-    ("误导性陈述", "信息披露违规"),
+    {"kw": "立案", "flag": "立案调查", "severity": "high"},
+    {"kw": "行政处罚", "flag": "处罚", "severity": "high",
+     "exclude": ("撤销处罚", "不予处罚")},
+    {"kw": "处罚", "flag": "处罚", "severity": "high",
+     "exclude": ("撤销处罚", "不予处罚")},
+    {"kw": "减持", "flag": "减持", "severity": "medium",
+     "exclude": ("不减持", "未减持", "终止减持", "减持计划期限届满",
+                 "减持计划实施完成", "减持完成", "减持完毕")},
+    {"kw": "解禁", "flag": "限售解禁", "severity": "medium"},
+    {"kw": "预亏", "flag": "业绩预亏", "severity": "high"},
+    {"kw": "首亏", "flag": "业绩预亏", "severity": "high"},
+    {"kw": "下修", "flag": "业绩下修", "severity": "high",
+     "exclude": ("上修",)},
+    {"kw": "退市", "flag": "ST/退市风险", "severity": "high",
+     "exclude": ("撤销退市", "撤销退市风险警示", "不触及退市")},
+    {"kw": "风险警示", "flag": "ST/退市风险", "severity": "high",
+     "exclude": ("撤销风险警示", "撤销退市风险警示")},
+    {"kw": "ST", "flag": "ST/退市风险", "severity": "high",
+     "exclude": ("撤销", "摘帽", "申请撤销")},
+    {"kw": "问询", "flag": "监管问询", "severity": "medium"},
+    {"kw": "关注函", "flag": "监管问询", "severity": "medium"},
+    {"kw": "监管函", "flag": "监管问询", "severity": "medium"},
+    {"kw": "诉讼", "flag": "诉讼仲裁", "severity": "medium",
+     "exclude": ("无诉讼", "不存在诉讼", "未涉及诉讼", "不涉及诉讼")},
+    {"kw": "仲裁", "flag": "诉讼仲裁", "severity": "medium",
+     "exclude": ("无仲裁", "不存在仲裁", "未涉及仲裁")},
+    {"kw": "商誉减值", "flag": "商誉/资产减值", "severity": "high",
+     "exclude": ("不计提", "无商誉减值", "未计提")},
+    {"kw": "计提减值", "flag": "商誉/资产减值", "severity": "medium",
+     "exclude": ("不计提", "未计提", "无需计提")},
+    {"kw": "减值准备", "flag": "商誉/资产减值", "severity": "medium",
+     "exclude": ("不计提", "未计提", "无需计提", "冲回")},
+    {"kw": "质押", "flag": "股东质押", "severity": "medium",
+     "exclude": ("解除质押", "质押解除", "不存在质押", "无质押", "未质押")},
+    {"kw": "冻结", "flag": "股份冻结", "severity": "medium",
+     "exclude": ("解除冻结", "冻结解除", "解冻")},
+    {"kw": "失信", "flag": "失信被执行", "severity": "high",
+     "exclude": ("移出失信", "撤销失信")},
+    {"kw": "被执行", "flag": "失信被执行", "severity": "medium",
+     "exclude": ("解除", "已履行")},
+    {"kw": "停牌", "flag": "停牌", "severity": "high",
+     "exclude": ("复牌", "不停牌", "无须停牌")},
+    {"kw": "财务造假", "flag": "信息披露违规", "severity": "high"},
+    {"kw": "虚假记载", "flag": "信息披露违规", "severity": "high",
+     "exclude": ("不存在虚假记载",)},
+    {"kw": "误导性陈述", "flag": "信息披露违规", "severity": "high"},
 )
 
 
@@ -545,19 +564,26 @@ def scan_announcement_risks(code: str, days: int = 7) -> list:
     seen = set()
     for a in anns:
         text = f"{a.get('type', '')} {a.get('title', '')}"
-        for kw, flag in _ANNOUNCEMENT_RISK_RULES:
-            if kw and kw in text:
-                key = (flag, a.get("date"), str(a.get("title", ""))[:40])
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append({
-                    "flag": flag,
-                    "keyword": kw,
-                    "title": str(a.get("title", ""))[:100],
-                    "date": str(a.get("date", "")),
-                    "type": str(a.get("type", "")),
-                })
+        for rule in _ANNOUNCEMENT_RISK_RULES:
+            kw = rule.get("kw") or ""
+            flag = rule.get("flag") or ""
+            if not kw or kw not in text:
+                continue
+            excludes = rule.get("exclude") or ()
+            if any(ex and ex in text for ex in excludes):
+                continue
+            key = (flag, a.get("date"), str(a.get("title", ""))[:40])
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({
+                "flag": flag,
+                "keyword": kw,
+                "severity": rule.get("severity") or "medium",
+                "title": str(a.get("title", ""))[:100],
+                "date": str(a.get("date", "")),
+                "type": str(a.get("type", "")),
+            })
     out.sort(key=lambda x: str(x.get("date", "")), reverse=True)
     return out[:12]
 
