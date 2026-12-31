@@ -1,6 +1,7 @@
 """交易日志 SQLite 存储：主库 + 盘点归档 + merge 表。"""
 
 import os
+import json
 import sqlite3
 import threading
 from contextlib import closing
@@ -47,6 +48,84 @@ CREATE TABLE IF NOT EXISTS market_turnover (
 )
 """
 
+# 每日大盘指标快照（情绪分/涨跌家数/涨跌停/成交额/资金/指数收盘）
+_MARKET_SNAPSHOT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS market_snapshot (
+    trade_date TEXT PRIMARY KEY,
+    updated_at TEXT,
+    sentiment_score REAL,
+    sentiment_label TEXT,
+    up INTEGER,
+    down INTEGER,
+    flat INTEGER,
+    total INTEGER,
+    market_amount REAL,
+    market_amount_delta REAL,
+    market_amount_vs_ma5 REAL,
+    market_amount_vs_ma20 REAL,
+    market_amount_pct20 REAL,
+    limit_up INTEGER,
+    limit_down INTEGER,
+    broken INTEGER,
+    broken_rate REAL,
+    max_board INTEGER,
+    promote_ratio REAL,
+    prev_limit_up_avg_chg REAL,
+    main_flow_net REAL,
+    north_net REAL,
+    south_net REAL,
+    sh_close REAL,
+    sz_close REAL,
+    cyb_close REAL,
+    hs300_close REAL,
+    index_closes_json TEXT
+)
+"""
+
+# 每日行业板块快照（涨跌幅/净流入/成交额/净占比）
+_SECTOR_SNAPSHOT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sector_snapshot (
+    trade_date TEXT NOT NULL,
+    sector TEXT NOT NULL,
+    pct_chg REAL,
+    net_inflow REAL,
+    amount REAL,
+    net_ratio REAL,
+    updated_at TEXT,
+    PRIMARY KEY (trade_date, sector)
+)
+"""
+
+_MARKET_SNAPSHOT_COLS = (
+    "updated_at", "sentiment_score", "sentiment_label",
+    "up", "down", "flat", "total",
+    "market_amount", "market_amount_delta",
+    "market_amount_vs_ma5", "market_amount_vs_ma20", "market_amount_pct20",
+    "limit_up", "limit_down", "broken", "broken_rate",
+    "max_board", "promote_ratio", "prev_limit_up_avg_chg",
+    "main_flow_net", "north_net", "south_net",
+    "sh_close", "sz_close", "cyb_close", "hs300_close",
+    "index_closes_json",
+)
+_MARKET_SNAPSHOT_INT_COLS = {"up", "down", "flat", "total", "limit_up",
+                             "limit_down", "broken", "max_board"}
+
+
+def _num(v):
+    try:
+        f = float(v)
+        return f if f == f else None
+    except Exception:
+        return None
+
+
+def _int_or_none(v):
+    try:
+        f = float(v)
+        return int(f) if f == f else None
+    except Exception:
+        return None
+
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_trades_date_time ON trades(trade_date, trade_time)",
     "CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy)",
@@ -58,6 +137,12 @@ def _open(path: Path):
     conn.execute("PRAGMA busy_timeout=3000")
     conn.execute(_SCHEMA)
     conn.execute(_TURNOVER_SCHEMA)
+    conn.execute(_MARKET_SNAPSHOT_SCHEMA)
+    conn.execute(_SECTOR_SNAPSHOT_SCHEMA)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sector_snapshot_date "
+        "ON sector_snapshot(trade_date, sector)"
+    )
     cols = [row[1] for row in conn.execute("PRAGMA table_info(trades)")]
     if "source" not in cols:
         conn.execute("ALTER TABLE trades ADD COLUMN source TEXT DEFAULT '实时'")
@@ -100,6 +185,120 @@ def get_recent_market_turnover(trade_date: str, limit: int = 20) -> list[float]:
             (str(trade_date), int(limit)),
         ).fetchall()
     return [float(r[0]) for r in rows]
+
+
+def save_market_snapshot(trade_date: str, market: dict,
+                         sectors: list[dict] | None = None) -> None:
+    """保存/更新某交易日大盘指标快照，并可选保存当日行业板块快照。"""
+    if not trade_date:
+        return
+    market = market or {}
+    vals = []
+    for col in _MARKET_SNAPSHOT_COLS:
+        raw = market.get(col)
+        if col == "sentiment_label":
+            vals.append(None if raw is None else str(raw))
+        elif col == "index_closes_json":
+            if isinstance(raw, (dict, list)):
+                vals.append(json.dumps(raw, ensure_ascii=False))
+            else:
+                vals.append(None if raw is None else str(raw))
+        elif col == "updated_at":
+            vals.append(None if raw is None else str(raw))
+        elif col in _MARKET_SNAPSHOT_INT_COLS:
+            vals.append(_int_or_none(raw))
+        else:
+            vals.append(_num(raw))
+    cols = ("trade_date",) + _MARKET_SNAPSHOT_COLS
+    placeholders = ",".join("?" for _ in cols)
+    updates = ",".join(f"{c}=excluded.{c}" for c in _MARKET_SNAPSHOT_COLS)
+    with _LOCK, closing(_open(MAIN_DB)) as conn:
+        conn.execute(
+            f"INSERT INTO market_snapshot ({','.join(cols)}) VALUES ({placeholders}) "
+            f"ON CONFLICT(trade_date) DO UPDATE SET {updates}",
+            [str(trade_date)] + vals,
+        )
+        if sectors is not None:
+            conn.execute(
+                "DELETE FROM sector_snapshot WHERE trade_date=?",
+                (str(trade_date),),
+            )
+            rows = []
+            for s in sectors:
+                name = str(s.get("sector") or s.get("板块") or "").strip()
+                if not name:
+                    continue
+                rows.append((
+                    str(trade_date), name,
+                    _num(s.get("pct_chg", s.get("涨跌幅"))),
+                    _num(s.get("net_inflow", s.get("净流入"))),
+                    _num(s.get("amount", s.get("成交额"))),
+                    _num(s.get("net_ratio", s.get("净占比"))),
+                    market.get("updated_at"),
+                ))
+            if rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO sector_snapshot "
+                    "(trade_date, sector, pct_chg, net_inflow, amount, net_ratio, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    rows,
+                )
+        conn.commit()
+
+
+def get_market_snapshots(limit: int = 120) -> list[dict]:
+    """取最近的每日大盘快照，按交易日升序（旧 -> 新）。"""
+    with closing(_open(MAIN_DB)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM market_snapshot ORDER BY trade_date DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+    return [dict(r) for r in reversed(rows)]
+
+
+def get_latest_sector_snapshots(trade_date: str | None = None) -> list[dict]:
+    """取指定交易日（默认最新快照日）的行业板块快照。"""
+    with closing(_open(MAIN_DB)) as conn:
+        conn.row_factory = sqlite3.Row
+        if not trade_date:
+            row = conn.execute(
+                "SELECT MAX(trade_date) AS d FROM sector_snapshot"
+            ).fetchone()
+            trade_date = row["d"] if row and row["d"] else None
+        if not trade_date:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM sector_snapshot WHERE trade_date=? "
+            "ORDER BY net_inflow DESC",
+            (str(trade_date),),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_sector_streak(sector: str) -> dict:
+    """某行业板块连续净流入天数（从最近快照日向前连续 net_inflow>0）。"""
+    if not sector:
+        return {"days": 0, "latest_date": "", "latest_net": None}
+    with closing(_open(MAIN_DB)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT trade_date, net_inflow FROM sector_snapshot "
+            "WHERE sector=? ORDER BY trade_date DESC LIMIT 60",
+            (str(sector),),
+        ).fetchall()
+    if not rows:
+        return {"days": 0, "latest_date": "", "latest_net": None}
+    latest_date = str(rows[0]["trade_date"] or "")
+    latest_net = _num(rows[0]["net_inflow"])
+    days = 0
+    for r in rows:
+        net = _num(r["net_inflow"])
+        if net is not None and net > 0:
+            days += 1
+        else:
+            break
+    return {"days": days, "latest_date": latest_date, "latest_net": latest_net}
 
 
 def ensure_database(path: Path | None = None) -> None:

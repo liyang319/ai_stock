@@ -1855,6 +1855,121 @@ def collect_index_snapshot() -> dict:
         except Exception as exc:
             errors.append(f"成交额历史记录失败：{exc}")
 
+    # 市场情绪综合分 + 每日大盘/板块快照落盘 + 历史分位
+    sentiment_snap = None
+    if breadth:
+        try:
+            sentiment_snap = _sentiment_score(
+                breadth, market_amount_vs_ma5, market_amount_vs_ma20,
+                limit_stats, main_flow, market_amount,
+            )
+        except Exception:
+            sentiment_snap = None
+    dimension_history = {}
+    sector_streaks = {}
+    try:
+        today_s = dt.date.today().strftime("%Y-%m-%d")
+        now_str = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        index_closes = {}
+        if index_spot is not None and not index_spot.empty:
+            for ic_code in ("000001", "399001", "399106", "399006", "000300", "000688"):
+                irow = index_spot[index_spot["代码"] == ic_code]
+                if not irow.empty:
+                    iv = to_float(irow.iloc[0].get("最新价"))
+                    if iv is not None:
+                        index_closes[ic_code] = iv
+        market_doc = {
+            "updated_at": now_str,
+            "sentiment_score": sentiment_snap["score"] if sentiment_snap else None,
+            "sentiment_label": sentiment_snap["label"] if sentiment_snap else None,
+            "up": breadth["up"] if breadth else None,
+            "down": breadth["down"] if breadth else None,
+            "flat": breadth["flat"] if breadth else None,
+            "total": breadth["total"] if breadth else None,
+            "market_amount": market_amount,
+            "market_amount_delta": market_amount_delta,
+            "market_amount_vs_ma5": market_amount_vs_ma5,
+            "market_amount_vs_ma20": market_amount_vs_ma20,
+            "market_amount_pct20": market_amount_pct20,
+            "limit_up": limit_stats.get("limit_up") if limit_stats else None,
+            "limit_down": limit_stats.get("limit_down") if limit_stats else None,
+            "broken": limit_stats.get("broken") if limit_stats else None,
+            "broken_rate": limit_stats.get("broken_rate") if limit_stats else None,
+            "max_board": limit_stats.get("max_board") if limit_stats else None,
+            "promote_ratio": limit_stats.get("promote_ratio") if limit_stats else None,
+            "prev_limit_up_avg_chg": limit_stats.get("prev_limit_up_avg_chg") if limit_stats else None,
+            "main_flow_net": main_flow.get("主力") if main_flow else None,
+            "north_net": hsgt.get("north_net") if hsgt else None,
+            "south_net": hsgt.get("south_net") if hsgt else None,
+            "sh_close": index_closes.get("000001"),
+            "sz_close": index_closes.get("399001") or index_closes.get("399106"),
+            "cyb_close": index_closes.get("399006"),
+            "hs300_close": index_closes.get("000300"),
+            "index_closes_json": index_closes,
+        }
+        sector_rows = []
+        if sector_rank is not None and not sector_rank.empty:
+            for _, sr in sector_rank.iterrows():
+                sector_rows.append({
+                    "sector": sr.get("板块"),
+                    "pct_chg": sr.get("涨跌幅"),
+                    "net_inflow": sr.get("净流入"),
+                    "amount": sr.get("成交额"),
+                    "net_ratio": sr.get("净占比"),
+                })
+        if dt.date.today().weekday() < 5:
+            db_log.save_market_snapshot(today_s, market_doc, sector_rows)
+
+        hist_rows = [
+            row for row in db_log.get_market_snapshots(180)
+            if str(row.get("trade_date") or "") < today_s
+        ]
+
+        def _pct_rank(cur_val, vals):
+            try:
+                cur = float(cur_val)
+            except Exception:
+                return None
+            clean = []
+            for v in vals:
+                try:
+                    fv = float(v)
+                    if fv == fv:
+                        clean.append(fv)
+                except Exception:
+                    pass
+            if len(clean) < 3:
+                return None
+            below = sum(1 for x in clean if x < cur)
+            return below / len(clean) * 100
+
+        def _last_vals(key, n):
+            return [r.get(key) for r in hist_rows[-n:] if r.get(key) is not None]
+
+        cur_sent = sentiment_snap["score"] if sentiment_snap else None
+        cur_board = limit_stats.get("max_board") if limit_stats else None
+        dimension_history = {
+            "sentiment_pct20": _pct_rank(cur_sent, _last_vals("sentiment_score", 20)),
+            "sentiment_pct60": _pct_rank(cur_sent, _last_vals("sentiment_score", 60)),
+            "max_board_pct20": _pct_rank(cur_board, _last_vals("max_board", 20)),
+            "max_board_pct60": _pct_rank(cur_board, _last_vals("max_board", 60)),
+            "volume_pct20": _pct_rank(market_amount, _last_vals("market_amount", 20)),
+            "volume_pct60": _pct_rank(market_amount, _last_vals("market_amount", 60)),
+            "samples": len(hist_rows),
+        }
+        if sector_rank is not None and not sector_rank.empty and "净流入" in sector_rank.columns:
+            top_sec = sector_rank.sort_values("净流入", ascending=False).head(5)
+            for _, sr_row in top_sec.iterrows():
+                sname = str(sr_row.get("板块") or "")
+                if not sname:
+                    continue
+                try:
+                    sector_streaks[sname] = db_log.get_sector_streak(sname)["days"]
+                except Exception:
+                    pass
+    except Exception as exc:
+        errors.append(f"每日大盘快照保存失败：{exc}")
+
     return {
         "index_spot": index_spot,
         "global_spot": global_spot,
@@ -1876,6 +1991,9 @@ def collect_index_snapshot() -> dict:
         "flow_agg": flow_agg,
         "hsgt": hsgt,
         "main_flow": main_flow,
+        "sentiment": sentiment_snap,
+        "dimension_history": dimension_history,
+        "sector_streaks": sector_streaks,
         "updated": dt.datetime.now(),
         "errors": errors,
     }
@@ -3469,6 +3587,40 @@ def render_index_panel() -> None:
             snapshot.get("limit_stats"),
             snapshot.get("market_amount_same_time"),
         )
+        dh = snapshot.get("dimension_history") or {}
+        if dh:
+            def _pct_txt_ui(v):
+                return f"{float(v):.0f}%" if v is not None else "--"
+            hp = []
+            if dh.get("sentiment_pct20") is not None or dh.get("sentiment_pct60") is not None:
+                hp.append(
+                    f"情绪分 近20日分位 {_pct_txt_ui(dh.get('sentiment_pct20'))}"
+                    f" / 近60日 {_pct_txt_ui(dh.get('sentiment_pct60'))}"
+                )
+            if dh.get("max_board_pct20") is not None or dh.get("max_board_pct60") is not None:
+                hp.append(
+                    f"最高连板 近20日分位 {_pct_txt_ui(dh.get('max_board_pct20'))}"
+                    f" / 近60日 {_pct_txt_ui(dh.get('max_board_pct60'))}"
+                )
+            if dh.get("volume_pct20") is not None or dh.get("volume_pct60") is not None:
+                hp.append(
+                    f"成交额 近20日分位 {_pct_txt_ui(dh.get('volume_pct20'))}"
+                    f" / 近60日 {_pct_txt_ui(dh.get('volume_pct60'))}"
+                )
+            if hp:
+                st.caption(
+                    f"历史分位（本地每日快照 {dh.get('samples', 0)} 日）："
+                    + "；".join(hp)
+                )
+        streaks = snapshot.get("sector_streaks") or {}
+        if streaks:
+            stxt = "、".join(
+                f"{k} {v}天"
+                for k, v in sorted(streaks.items(), key=lambda kv: -kv[1])[:5]
+                if v
+            )
+            if stxt:
+                st.caption("连续净流入板块（近端）：" + stxt)
 
     errors = snapshot.get("errors") or []
     if errors:
@@ -4002,6 +4154,315 @@ def _paper_metric_card(label: str, value: str, color: str = "#111111") -> str:
     )
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _get_ai_benchmark_series(start_date: str, end_date: str,
+                             watch_codes: tuple) -> dict:
+    """AI账户对比基准：沪深300 与 自选等权 净值序列（起点归一化为1）。"""
+    dates = []
+    hs_arr = []
+    watch_arr = []
+    try:
+        bdf = get_index_kline("a_index", "sh000300", days=600)
+        if bdf is not None and not bdf.empty:
+            bdf = bdf.sort_values("日期").copy()
+            bdf["_d"] = pd.to_datetime(bdf["日期"]).dt.strftime("%Y-%m-%d")
+            bdf = bdf[(bdf["_d"] >= start_date) & (bdf["_d"] <= end_date)]
+            hs_series = pd.Series(
+                pd.to_numeric(bdf["收盘"], errors="coerce").values,
+                index=bdf["_d"].values,
+            ).dropna()
+            if not hs_series.empty:
+                dates = list(hs_series.index)
+                base_hs = float(hs_series.iloc[0]) or 1.0
+                hs_series = hs_series / base_hs
+    except Exception:
+        hs_series = pd.Series(dtype=float)
+        dates = []
+    if not dates:
+        return {"dates": [], "hs300": [], "watch": []}
+
+    stock_series = {}
+    for c in watch_codes or ():
+        try:
+            df = get_kline(
+                str(c), "daily",
+                start_date.replace("-", ""), end_date.replace("-", ""),
+            )
+        except Exception:
+            continue
+        if df is None or df.empty:
+            continue
+        try:
+            df = df.sort_values("日期").copy()
+            df["_d"] = pd.to_datetime(df["日期"]).dt.strftime("%Y-%m-%d")
+            s = pd.Series(
+                pd.to_numeric(df["收盘"], errors="coerce").values,
+                index=df["_d"].values,
+            ).dropna()
+            if not s.empty and float(s.iloc[0]) > 0:
+                stock_series[str(c)] = s / float(s.iloc[0])
+        except Exception:
+            continue
+    if stock_series:
+        wdf = pd.DataFrame(stock_series).reindex(dates).ffill()
+        w_mean = wdf.mean(axis=1, skipna=True)
+        w_valid = wdf.notna().any(axis=1)
+        watch_arr = [
+            float(v) if (ok and pd.notna(v)) else None
+            for v, ok in zip(w_mean.values, w_valid.values)
+        ]
+    else:
+        watch_arr = [None] * len(dates)
+    hs_re = hs_series.reindex(dates).ffill()
+    hs_arr = [float(v) if pd.notna(v) else None for v in hs_re.values]
+    return {"dates": dates, "hs300": hs_arr, "watch": watch_arr}
+
+
+def _render_ai_performance(mode: str, strategy: str,
+                           current_equity: float) -> None:
+    """AI建议账户：资金曲线（vs 沪深300 vs 自选等权）+ 绩效指标 + 行情状态归因。"""
+    try:
+        hist = paper_db.get_equity_history(mode, strategy)
+    except Exception:
+        hist = []
+    eq_map = {}
+    for r in hist:
+        d = str(r.get("trade_date") or "")[:10]
+        try:
+            v = float(r.get("total_asset") or 0)
+        except Exception:
+            v = 0.0
+        if d and v > 0:
+            eq_map[d] = v
+    today_s = dt.date.today().strftime("%Y-%m-%d")
+    if current_equity and current_equity > 0:
+        eq_map[today_s] = float(current_equity)
+    if not eq_map:
+        st.caption("AI账户暂无权益记录，产生交易后开始绘制资金曲线。")
+        return
+    sorted_dates = sorted(eq_map.keys())
+    start_date = sorted_dates[0]
+    end_date = max(sorted_dates[-1], today_s)
+    try:
+        watch_codes = tuple(dict.fromkeys(st.session_state.get("watchlist", [])))
+    except Exception:
+        watch_codes = ()
+    bench = _get_ai_benchmark_series(start_date, end_date, watch_codes)
+    dates = list(bench.get("dates") or [])
+    if start_date not in dates:
+        dates = [start_date] + [d for d in dates if d > start_date]
+    if not dates:
+        dates = sorted_dates
+
+    eq_s = pd.Series(eq_map, dtype=float).sort_index()
+    eq_aligned = eq_s.reindex(dates).ffill().bfill()
+    base_eq = None
+    eq_vals = []
+    for v in eq_aligned.values:
+        try:
+            fv = float(v)
+        except Exception:
+            fv = None
+        if base_eq is None and fv and fv > 0:
+            base_eq = fv
+        eq_vals.append(fv)
+    if not base_eq:
+        st.caption("AI账户暂无有效权益数据。")
+        return
+    ai_norm = [
+        (v / base_eq) if (v is not None and v > 0) else None for v in eq_vals
+    ]
+    hs_vals = list(bench.get("hs300") or [])
+    if len(hs_vals) != len(bench.get("dates") or []):
+        hs_vals = []
+    # 若在 dates 前补了 start_date，需要对齐基准序列
+    if len(hs_vals) == len(bench.get("dates") or []) and bench.get("dates"):
+        bdates = list(bench.get("dates"))
+        hs_map = dict(zip(bdates, hs_vals))
+        watch_map = dict(zip(bdates, list(bench.get("watch") or [])))
+        hs_plot = [hs_map.get(d) for d in dates]
+        watch_plot = [watch_map.get(d) for d in dates]
+    else:
+        hs_plot = [None] * len(dates)
+        watch_plot = [None] * len(dates)
+
+    with st.container(border=True):
+        st.subheader("AI账户资金曲线与基准对比")
+        st.caption(
+            "净值起点=1（起始日=账户首个权益快照）；基准：沪深300、自选等权（当前自选股等权持有）；"
+            "权益按交易日向前填充。"
+        )
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(
+            x=dates, y=ai_norm, mode="lines", name="AI账户",
+            line={"width": 2.4, "color": "#0ea5e9"},
+        ))
+        if any(v is not None for v in hs_plot):
+            fig.add_trace(go.Scatter(
+                x=dates, y=hs_plot, mode="lines", name="沪深300",
+                line={"width": 1.6, "color": "#f59e0b"},
+            ))
+        if any(v is not None for v in watch_plot):
+            fig.add_trace(go.Scatter(
+                x=dates, y=watch_plot, mode="lines", name="自选等权",
+                line={"width": 1.6, "color": "#22c55e"},
+            ))
+        fig.update_layout(
+            height=320,
+            margin={"l": 10, "r": 10, "t": 10, "b": 10},
+            hovermode="x unified",
+            yaxis_title="净值（起点=1）",
+            legend={"orientation": "h", "yanchor": "bottom", "y": 1.02},
+        )
+        st.plotly_chart(fig, width="stretch", key="ai_equity_curve")
+
+        # ---- 绩效指标 ----
+        s = pd.Series(eq_vals, index=dates, dtype=float).ffill()
+        rets = s.pct_change().dropna()
+        final_eq = next((v for v in reversed(eq_vals) if v), base_eq)
+        total_ret = (final_eq / base_eq - 1) * 100
+        running_max = s.cummax()
+        max_dd = float((s / running_max - 1).min() * 100) if len(s) else None
+        sharpe = None
+        if len(rets) >= 3:
+            std = float(rets.std(ddof=0))
+            if std > 0:
+                sharpe = float(rets.mean() / std * np.sqrt(252))
+        try:
+            orders = paper_db.get_orders(mode, strategy, 5000)
+        except Exception:
+            orders = []
+        sells_pnl = []
+        for o in orders:
+            if str(o.get("action")) != "卖":
+                continue
+            try:
+                rp = float(o.get("realized_pnl") or 0)
+            except Exception:
+                rp = 0.0
+            if rp != 0:
+                sells_pnl.append(rp)
+        win_rate = (
+            sum(1 for p in sells_pnl if p > 0) / len(sells_pnl) * 100
+            if sells_pnl else None
+        )
+        pl_ratio = None
+        if sells_pnl:
+            wins = [p for p in sells_pnl if p > 0]
+            losses = [abs(p) for p in sells_pnl if p < 0]
+            if wins and losses:
+                pl_ratio = (sum(wins) / len(wins)) / (sum(losses) / len(losses))
+        turnover_amt = 0.0
+        fee_sum = 0.0
+        for o in orders:
+            try:
+                turnover_amt += abs(float(o.get("amount") or 0))
+                fee_sum += abs(float(o.get("fee") or 0))
+            except Exception:
+                pass
+        avg_eq = float(s.mean()) if len(s) else base_eq
+        turnover_rate = (turnover_amt / avg_eq * 100) if avg_eq > 0 else None
+        fee_ratio = (fee_sum / turnover_amt * 100) if turnover_amt > 0 else None
+
+        def _fmt_pct(v, sign=False):
+            return f"{v:+.2f}%" if (v is not None and sign) else (
+                f"{v:.2f}%" if v is not None else "--"
+            )
+
+        m1 = st.columns(4)
+        m1[0].metric("区间收益", _fmt_pct(total_ret, sign=True))
+        m1[1].metric("最大回撤", _fmt_pct(max_dd))
+        m1[2].metric("年化夏普", f"{sharpe:.2f}" if sharpe is not None else "--")
+        m1[3].metric(
+            "已平仓胜率", f"{win_rate:.1f}%" if win_rate is not None else "--"
+        )
+        m2 = st.columns(4)
+        m2[0].metric("盈亏比", f"{pl_ratio:.2f}" if pl_ratio is not None else "--")
+        m2[1].metric(
+            "累计换手率", f"{turnover_rate:.1f}%" if turnover_rate is not None else "--"
+        )
+        m2[2].metric(
+            "手续费占成交额", f"{fee_ratio:.2f}%" if fee_ratio is not None else "--"
+        )
+        m2[3].metric("手续费合计", f"{fee_sum:,.2f}")
+
+        # ---- 行情状态归因 ----
+        try:
+            snap_rows = db_log.get_market_snapshots(365)
+        except Exception:
+            snap_rows = []
+        regime_by_date = {
+            str(r.get("trade_date")): (r.get("sentiment_label") or "未知")
+            for r in snap_rows if r.get("trade_date")
+        }
+        daily_ret = s.pct_change()
+        hs_s = pd.Series(
+            [np.nan if v is None else v for v in hs_plot],
+            index=dates, dtype=float,
+        ).ffill()
+        hs_ret = hs_s.pct_change()
+        groups = {}
+        for d in dates:
+            if d not in daily_ret.index:
+                continue
+            r_ai = daily_ret.get(d)
+            if r_ai is None or pd.isna(r_ai):
+                continue
+            label = regime_by_date.get(d, "未知/无快照")
+            g = groups.setdefault(
+                label, {"days": 0, "ai_sum": 0.0, "hs_sum": 0.0, "hs_n": 0, "win": 0}
+            )
+            g["days"] += 1
+            g["ai_sum"] += float(r_ai) * 100
+            if float(r_ai) > 0:
+                g["win"] += 1
+            r_hs = hs_ret.get(d) if d in hs_ret.index else None
+            if r_hs is not None and not pd.isna(r_hs):
+                g["hs_sum"] += float(r_hs) * 100
+                g["hs_n"] += 1
+        ord_groups = {}
+        for o in orders:
+            if str(o.get("action")) != "卖":
+                continue
+            try:
+                rp = float(o.get("realized_pnl") or 0)
+            except Exception:
+                rp = 0.0
+            if rp == 0:
+                continue
+            label = regime_by_date.get(str(o.get("trade_date")), "未知/无快照")
+            og = ord_groups.setdefault(label, {"sells": 0, "win": 0, "pnl": 0.0})
+            og["sells"] += 1
+            og["pnl"] += rp
+            if rp > 0:
+                og["win"] += 1
+        regime_rows = []
+        for label, g in groups.items():
+            og = ord_groups.get(label, {"sells": 0, "win": 0, "pnl": 0.0})
+            regime_rows.append({
+                "行情状态": label,
+                "交易日数": g["days"],
+                "AI日均涨跌": f"{g['ai_sum'] / g['days']:+.2f}%",
+                "沪深300日均": (
+                    f"{g['hs_sum'] / g['hs_n']:+.2f}%" if g["hs_n"] else "--"
+                ),
+                "AI日胜率": f"{g['win'] / g['days'] * 100:.1f}%",
+                "已平仓卖出": og["sells"],
+                "卖出胜率": (
+                    f"{og['win'] / og['sells'] * 100:.1f}%" if og["sells"] else "--"
+                ),
+                "已实现盈亏": f"{og['pnl']:+,.2f}",
+            })
+        if regime_rows:
+            st.markdown("**按行情状态归因**")
+            st.dataframe(
+                pd.DataFrame(regime_rows), hide_index=True, width="stretch"
+            )
+            st.caption(
+                "行情状态来自本地每日大盘快照（情绪分档）；历史缺失的日期归为「未知/无快照」。"
+            )
+
+
 def render_paper_account(mode: str, strategy: str,
                          prev_close_map: dict | None = None) -> None:
     account = paper_db.get_account(mode, strategy)
@@ -4055,6 +4516,12 @@ def render_paper_account(mode: str, strategy: str,
         _paper_metric_card("收益率", f"{return_rate:+.2f}%", return_color),
         unsafe_allow_html=True,
     )
+
+    if strategy == AI_STRATEGY_NAME and mode == paper_db.MODE_LIVE:
+        try:
+            _render_ai_performance(mode, strategy, total)
+        except Exception as exc:
+            st.caption(f"AI账户资金曲线暂不可用：{exc}")
 
     st.markdown("**持仓**")
     _paper_holdings_table(
@@ -5824,6 +6291,41 @@ def _market_ai_context(snapshot: dict) -> str:
         lines.append(
             f"市场情绪综合分：{sent['score']}/100（{sent['label']}；{sent['detail']}）"
         )
+    except Exception:
+        pass
+    try:
+        dh = snapshot.get("dimension_history") or {}
+        if dh:
+            def _pct_txt(v):
+                return f"{float(v):.0f}%" if v is not None else "--"
+            hp = []
+            if dh.get("sentiment_pct20") is not None or dh.get("sentiment_pct60") is not None:
+                hp.append(
+                    f"情绪分近20日分位 {_pct_txt(dh.get('sentiment_pct20'))}/"
+                    f"近60日 {_pct_txt(dh.get('sentiment_pct60'))}"
+                )
+            if dh.get("max_board_pct20") is not None or dh.get("max_board_pct60") is not None:
+                hp.append(
+                    f"最高连板近20日分位 {_pct_txt(dh.get('max_board_pct20'))}/"
+                    f"近60日 {_pct_txt(dh.get('max_board_pct60'))}"
+                )
+            if dh.get("volume_pct20") is not None or dh.get("volume_pct60") is not None:
+                hp.append(
+                    f"成交额近20日分位 {_pct_txt(dh.get('volume_pct20'))}/"
+                    f"近60日 {_pct_txt(dh.get('volume_pct60'))}"
+                )
+            if hp:
+                lines.append(
+                    f"历史分位（已有 {dh.get('samples', 0)} 个历史快照）："
+                    + "；".join(hp)
+                )
+        streaks = snapshot.get("sector_streaks") or {}
+        if streaks:
+            stxt = "、".join(
+                f"{k} 连续净流入 {v} 天"
+                for k, v in sorted(streaks.items(), key=lambda kv: -kv[1])[:5]
+            )
+            lines.append("资金连续净流入板块：" + stxt)
     except Exception:
         pass
     try:
@@ -8298,6 +8800,7 @@ def page_help() -> None:
 - 账户级风控（默认）：总仓位上限80%；单行业仓位≤30%且最多3只；单概念仓位≤40%且最多4只（过滤宽泛概念）；账户自权益峰值回撤≥10%暂停开仓；当日亏损≥5%暂停开仓；连续亏损≥3笔冷却120分钟，冷却后仓位×50%；风险收益比 (压力−现价)/(现价−止损) < 1.5 放弃买入。均可在高级参数调整或设0关闭。
 - 回放账本跳过 AI建议；实时账本仍遵循涨停无法买入、跌停无法卖出、T+1。
 - 展示：AI建议持仓表新增「止损价/止盈价/建议周期/距止损%」列；AI分析页显示「AI风控触发记录」和「AI风控执行统计」；系统日志记录 AI 建议被拦截原因（同一原因5分钟内节流）。
+- AI建议账户新增「AI账户资金曲线与基准对比」：净值曲线（AI账户 / 沪深300 / 自选等权）、区间收益、最大回撤、年化夏普、已平仓胜率、盈亏比、累计换手率、手续费占比/合计，以及按行情状态（情绪分档）归因表。
 """
         )
 
@@ -8351,6 +8854,7 @@ def page_help() -> None:
 - 涨跌停情绪：涨停/跌停/炸板家数、炸板率、**最高连板**、**晋级率**（昨日涨停今日继续涨停占比）、**昨日涨停今日平均涨跌**；个股若命中涨停/炸板/跌停池，还会给出连板数、封板资金、炸板次数、涨停统计与所属行业。
 - 资金与板块：市场主力/分级资金、沪深港通、行业涨跌前5/后5、科技主要板块涨跌幅与净流入。
 - **市场情绪综合分（0~100）**：涨跌家数40 + 涨跌停30 + 成交额20 + 主力资金10；分档：情绪高涨(≥75)/偏乐观(≥60)/中性(≥40)/偏谨慎(≥25)/情绪低迷(<25)。
+- **每日大盘/板块快照**：每个交易日保存情绪分、涨跌家数、涨跌停/炸板/连板/晋级率、成交额、主力净流入、指数收盘与行业板块快照；据此计算情绪分/最高连板/成交额近20日与近60日分位、板块连续净流入天数（历史快照不足时显示 --）。
 
 #### 2. 个股实时、量能与盘中特征
 - 实时：最新价、涨跌幅、昨收、今开、最高、最低；成交量、量比、换手率、今日量/5日均量、较前日量、成交额。

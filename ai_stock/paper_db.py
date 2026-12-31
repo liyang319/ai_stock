@@ -352,7 +352,7 @@ def get_orders(mode: str, strategy: str, limit: int = 200) -> list[dict]:
     with closing(_open()) as conn:
         rows = conn.execute(
             "SELECT strategy, code, stock, action, price, quantity, amount, fee, "
-            "signal_time, trade_date, created_at FROM orders "
+            "realized_pnl, signal_time, trade_date, created_at FROM orders "
             "WHERE mode=? AND strategy=? ORDER BY id DESC LIMIT ?",
             (mode, strategy, limit),
         ).fetchall()
