@@ -1606,36 +1606,71 @@ def get_bj_breadth():
 @st.cache_data(ttl=60, show_spinner=False)
 def get_market_amount_same_time() -> dict | None:
     """沪深京成交额与昨日同一时刻对比（分钟成交额：上证指数+深证综指+北证50）。"""
+    import warnings
+
     today_str = dt.date.today().strftime("%Y-%m-%d")
     symbols = ("sh000001", "sz399106", "bj899050")
+    symbol_num = {
+        "sh000001": "000001", "sz399106": "399106", "bj899050": "899050"
+    }
+
+    def _norm_minute_df(df, time_cols, amount_cols):
+        if df is None or df.empty:
+            return None
+        try:
+            tcol = next((c for c in time_cols if c in df.columns), None)
+            acol = next((c for c in amount_cols if c in df.columns), None)
+            if not tcol or not acol:
+                return None
+            d = df.copy()
+            d["_dt"] = pd.to_datetime(d[tcol], errors="coerce")
+            d = d.dropna(subset=["_dt"])
+            if d.empty:
+                return None
+            d["_date"] = d["_dt"].dt.strftime("%Y-%m-%d")
+            d["_hm"] = d["_dt"].dt.strftime("%H:%M")
+            d["_amt"] = pd.to_numeric(d[acol], errors="coerce").fillna(0.0)
+            return d[["_date", "_hm", "_amt"]]
+        except Exception:
+            return None
+
+    def _fetch_sina(s):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return ak.stock_zh_a_minute(symbol=s, period="1", adjust="")
+
+    def _fetch_em(sym):
+        try:
+            end_dt = dt.datetime.now()
+            start_dt = end_dt - dt.timedelta(days=7)
+            df = _call_with_timeout(
+                lambda: ak.index_zh_a_hist_min_em(
+                    symbol=symbol_num[sym], period="1",
+                    start_date=start_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                    end_date=end_dt.strftime("%Y-%m-%d %H:%M:%S"),
+                ),
+                10, None, source="index_minute_em",
+            )
+            return _norm_minute_df(df, ("时间", "day"), ("成交额", "amount"))
+        except Exception:
+            return None
+
     frames = {}
     for sym in symbols:
         df = _call_with_timeout(
-            lambda s=sym: ak.stock_zh_a_minute(symbol=s, period="1", adjust=""),
+            lambda s=sym: _fetch_sina(s),
             8,
             None,
             source="index_minute",
         )
-        if df is None or df.empty:
+        d = _norm_minute_df(df, ("day", "时间"), ("amount", "成交额"))
+        if d is None:
+            d = _fetch_em(sym)
+        if d is None:
             if sym in ("sh000001", "sz399106"):
                 return None
             continue
-        try:
-            d = df.copy()
-            d["_dt"] = pd.to_datetime(d.get("day"), errors="coerce")
-            d = d.dropna(subset=["_dt"])
-            if d.empty:
-                if sym in ("sh000001", "sz399106"):
-                    return None
-                continue
-            d["_date"] = d["_dt"].dt.strftime("%Y-%m-%d")
-            d["_hm"] = d["_dt"].dt.strftime("%H:%M")
-            d["_amt"] = pd.to_numeric(d.get("amount"), errors="coerce").fillna(0.0)
-            frames[sym] = d
-        except Exception:
-            if sym in ("sh000001", "sz399106"):
-                return None
-            continue
+        frames[sym] = d
     if "sh000001" not in frames or "sz399106" not in frames:
         return None
 
